@@ -235,11 +235,24 @@ async def _wait_message(event: CallbackQuery | Message, wait_text: str) -> Messa
             # Нажатие, накопившееся пока бот был выключен: Telegram уже не принимает ответ («query is
             # too old»), но поиск к этому моменту списан — продолжаем, а не обрываем его без результата
             pass
-    if isinstance(event, CallbackQuery) and isinstance(event.message, Message):
-        await safe_edit(event, wait_text)
-        return event.message
-    target = event if isinstance(event, Message) else event.message
-    return await event.bot.send_message(target.chat.id, wait_text)
+        return await safe_edit(event, wait_text)
+    return await event.answer(wait_text)
+
+
+async def _show_result(msg: Message, text: str, **kwargs) -> None:
+    """Показывает итог поиска: правит сообщение «ищу…», а если оно удалено/недоступно — шлёт новое."""
+    try:
+        await msg.edit_text(text, **kwargs)
+        return
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e):
+            return
+    except Exception:
+        pass
+    try:
+        await msg.bot.send_message(msg.chat.id, text, **kwargs)
+    except Exception:
+        log.warning("Не удалось показать результат поиска в чат %s", msg.chat.id)
 
 
 async def _run_search(
@@ -258,7 +271,13 @@ async def _run_search(
     if not source:
         return
     wait_text = f"⏳ <b>{title}</b>\n\nГенерирую варианты и проверяю их в Telegram и на Fragment…"
-    msg = await _wait_message(event, wait_text)
+    try:
+        msg = await _wait_message(event, wait_text)
+    except Exception:
+        # Сообщение «ищу…» не ушло (сбой сети) — поиск не показан никому, возвращаем его
+        log.exception("Не удалось показать сообщение поиска")
+        await _refund(session, user, source)
+        return
 
     ticker = asyncio.create_task(_tick(msg, wait_text))
     try:
@@ -273,7 +292,8 @@ async def _run_search(
             result, _ = await checker.find_free(generator, exclude=exclude)
     except CheckerUnavailable:
         await _refund(session, user, source)
-        await msg.edit_text(
+        await _show_result(
+            msg,
             "⚠️ Сервисы проверки (Telegram / Fragment) сейчас не отвечают\n\n"
             "Поиск <b>не списан</b> — попробуйте через пару минут",
             reply_markup=inline.retry_kb(mode),
@@ -282,8 +302,9 @@ async def _run_search(
     except Exception:
         log.exception("Ошибка поиска")
         await _refund(session, user, source)
-        await msg.edit_text("⚠️ Сервис проверки временно недоступен. Поиск <b>не списан</b> — попробуйте позже",
-                            reply_markup=inline.retry_kb(mode))
+        await _show_result(msg,
+                           "⚠️ Сервис проверки временно недоступен. Поиск <b>не списан</b> — попробуйте позже",
+                           reply_markup=inline.retry_kb(mode))
         return
     finally:
         ticker.cancel()
@@ -291,7 +312,8 @@ async def _run_search(
     if not result:
         await _refund(session, user, source)
         hint = "попробуйте другую маску" if mode == "m" else "попробуйте ещё раз"
-        await msg.edit_text(
+        await _show_result(
+            msg,
             "😔 Свободных вариантов не нашлось — все комбинации заняты\n\n"
             f"Поиск <b>не списан</b> — {hint}",
             reply_markup=inline.retry_kb(mode),
@@ -302,11 +324,15 @@ async def _run_search(
     user.total_searches_done += 1
     await session.commit()
     # Друг засчитывается после первого поиска — проверяем сразу, а не при следующем нажатии
-    await notify_referrer(event.bot, session, user)
+    try:
+        await notify_referrer(event.bot, session, user)
+    except Exception:
+        log.exception("Не удалось засчитать реферала")  # результат поиска важнее — показываем дальше
     text = FOUND_TEXT.format(username=result.username, length=len(result.username))
     if result.is_likely:
         text += LIKELY_NOTE
-    await msg.edit_text(text, reply_markup=inline.found_kb(result.username, mode, row.id), disable_web_page_preview=True)
+    await _show_result(msg, text, reply_markup=inline.found_kb(result.username, mode, row.id),
+                       disable_web_page_preview=True)
 
 
 async def _tick(msg: Message, wait_text: str) -> None:
@@ -452,7 +478,12 @@ async def _run_word_search(
     if not source:
         return
     wait_text = f"⏳ <b>Подбираю ники по слову «{word}»</b>\n\nПроверяю варианты в Telegram и на Fragment…"
-    msg = await _wait_message(event, wait_text)
+    try:
+        msg = await _wait_message(event, wait_text)
+    except Exception:
+        log.exception("Не удалось показать сообщение поиска по слову")
+        await _refund(session, user, source)
+        return
     ticker = asyncio.create_task(_tick(msg, wait_text))
 
     names = word_variants(word)
@@ -476,7 +507,8 @@ async def _run_word_search(
             new_pos = len(names)
     except CheckerUnavailable:
         await _refund(session, user, source)
-        await msg.edit_text(
+        await _show_result(
+            msg,
             "⚠️ Сервисы проверки (Telegram / Fragment) сейчас не отвечают\n\n"
             "Поиск <b>не списан</b> — попробуйте через пару минут",
             reply_markup=inline.retry_kb("word"),
@@ -485,8 +517,9 @@ async def _run_word_search(
     except Exception:
         log.exception("Ошибка поиска по слову")
         await _refund(session, user, source)
-        await msg.edit_text("⚠️ Сервис проверки временно недоступен. Поиск <b>не списан</b> — попробуйте позже",
-                            reply_markup=inline.retry_kb("word"))
+        await _show_result(msg,
+                           "⚠️ Сервис проверки временно недоступен. Поиск <b>не списан</b> — попробуйте позже",
+                           reply_markup=inline.retry_kb("word"))
         return
     finally:
         ticker.cancel()
@@ -505,7 +538,8 @@ async def _run_word_search(
     if not found:
         await _refund(session, user, source)
         await state.update_data(word_pos=len(names), word_ids=[], word_trap=can_trap)
-        await msg.edit_text(
+        await _show_result(
+            msg,
             f"😔 Свободных вариантов для «{word}» больше не нашлось.{exact_line}\n\n"
             "Поиск <b>не списан</b> — попробуйте другое слово",
             reply_markup=inline.word_found_kb(word, False, can_trap, can_save=False),
@@ -518,7 +552,10 @@ async def _run_word_search(
         ids.append(row.id)
     user.total_searches_done += 1
     await session.commit()
-    await notify_referrer(event.bot, session, user)
+    try:
+        await notify_referrer(event.bot, session, user)
+    except Exception:
+        log.exception("Не удалось засчитать реферала")  # результат поиска важнее — показываем дальше
     await state.update_data(word_pos=new_pos, word_ids=ids, word_trap=can_trap)
 
     lines = [f"{i}. <code>@{r.username}</code>{' 🟡' if r.is_likely else ''}" for i, r in enumerate(found, 1)]
@@ -530,7 +567,7 @@ async def _run_word_search(
         + "\n\n👆 Нажмите на ник, чтобы скопировать. Занимайте скорее — свободные ники быстро разбирают"
         + (LIKELY_NOTE if any(r.is_likely for r in found) else "")
     )
-    await msg.edit_text(text, reply_markup=inline.word_found_kb(word, new_pos < len(names), can_trap))
+    await _show_result(msg, text, reply_markup=inline.word_found_kb(word, new_pos < len(names), can_trap))
 
 
 @router.callback_query(F.data == "s:wsave")
@@ -631,7 +668,8 @@ async def trap_input(message: Message, session: AsyncSession, user: User, state:
     catchable = [code for code, (st, _) in statuses.items() if st in ("taken", "unknown")]
     if not catchable:
         await state.set_state(None)
-        await wait.edit_text(
+        await _show_result(
+            wait,
             f"🪤 <b>@{name}</b>\n\n{format_statuses(name, statuses)}\n\n"
             "Ловить негде: там, где ник свободен, — занимайте его сейчас, а где он недоступен — "
             "ловушка не поможет",
@@ -643,8 +681,8 @@ async def trap_input(message: Message, session: AsyncSession, user: User, state:
     await state.set_state(None)
     await state.update_data(trap_name=name, trap_catchable=catchable, trap_selected=selected,
                             trap_text=format_statuses(name, statuses))
-    await wait.edit_text(_trap_select_text(name, format_statuses(name, statuses)),
-                         reply_markup=inline.trap_networks_kb(catchable, selected), disable_web_page_preview=True)
+    await _show_result(wait, _trap_select_text(name, format_statuses(name, statuses)),
+                       reply_markup=inline.trap_networks_kb(catchable, selected), disable_web_page_preview=True)
 
 
 def _trap_select_text(name: str, statuses_text: str) -> str:

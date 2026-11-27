@@ -5,6 +5,7 @@ import html
 import math
 import os
 import re
+import tempfile
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
@@ -124,7 +125,12 @@ async def acc_cancel(call: CallbackQuery, pool: MTProtoPool, state: FSMContext) 
 @router.callback_query(F.data.startswith("adm:acc:del:"))
 async def acc_delete(call: CallbackQuery, pool: MTProtoPool) -> None:
     name = call.data.split(":", 3)[3]
-    match = next((n for n, _, _ in pool.info() if n.startswith(name)), name)
+    names = [n for n, _, _ in pool.info()]
+    # Точное имя, затем префикс (имя в кнопке могло обрезаться до 64 байт), затем как есть
+    if name in names:
+        match = name
+    else:
+        match = next((n for n in names if n.startswith(name)), name)
     await pool.remove(match)
     await call.answer("🗑 Аккаунт удалён из пула")
     await safe_edit(call, *_accounts_screen(pool))
@@ -270,7 +276,9 @@ async def acc_code_input(message: Message, pool: MTProtoPool, state: FSMContext)
         await state.clear()
         await message.answer("Сессия входа устарела, начните заново")
         return
-    code = re.sub(r"\D", "", message.text)
+    # Убираем только пробелы и дефисы: код может быть словом из SMS (SentCodeTypeSmsWord/Phrase),
+    # и стирать буквы было бы нельзя
+    code = re.sub(r"[\s\-\u2010-\u2015]+", "", message.text)
     try:
         await data["client"].sign_in(data["phone"], code, phone_code_hash=data["hash"])
     except SessionPasswordNeededError:
@@ -343,13 +351,11 @@ async def acc_upload_file(message: Message, bot: Bot, pool: MTProtoPool) -> None
     if pool.has(name):
         await message.answer(f"ℹ️ Аккаунт {name} уже в пуле")
         return
-    # Временный файл в подпапке (импорт старых сессий её не сканирует): сессия переносится в БД,
-    # сам файл после этого не нужен
-    upload_dir = os.path.join(settings.SESSIONS_DIR, "_upload")
-    os.makedirs(upload_dir, exist_ok=True)
-    path = os.path.join(upload_dir, f"{message.from_user.id}_{name}")
-    await bot.download(message.document, destination=path)
+    os.makedirs(settings.DATA_DIR, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix="mtproto_upload_", suffix=".session", dir=settings.DATA_DIR)
+    os.close(fd)
     try:
+        await bot.download(message.document, destination=path)
         ok, info = await pool.add_session_file(path, name)
     finally:
         _safe_remove(path)

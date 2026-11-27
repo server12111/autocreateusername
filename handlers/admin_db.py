@@ -3,7 +3,7 @@
 Экспорт — целостная копия «на ходу» через backup API SQLite (учитывает журнал WAL, где лежат
 последние изменения; простое копирование файла bot.db их бы потеряло), сжатая gzip.
 Импорт — файл проверяется (формат, целостность, таблицы бота), админ видит, что в нём,
-и подтверждает. Перед заменой текущая база сохраняется в DATA_DIR/backups — последний импорт
+и подтверждает. Перед заменой текущая база сохраняется в DATA_DIR — последний импорт
 можно откатить кнопкой. После замены бот перезапускается (systemd поднимает его сам), чтобы
 аккаунты пула, настройки и кэши загрузились из новой базы.
 """
@@ -15,18 +15,22 @@ import logging
 import os
 import shutil
 import sqlite3
+import tempfile
 import time
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import make_url
 
 from config import settings
-from database.base import IS_SQLITE
+from database.sqlite_storage import (
+    SIDECARS, CorruptSQLiteFile, check_existing_file, copy_sqlite, open_sqlite,
+)
 from handlers.sections import safe_edit
 
 log = logging.getLogger(__name__)
@@ -39,7 +43,6 @@ REQUIRED_TABLES = {"users", "settings", "payments", "mtproto_accounts", "searche
 MAX_UPLOAD = 20 * 1024 * 1024  # больше Bot API скачать не даёт
 MAX_UNPACKED = 1024 * 1024 * 1024  # защита от «gzip-бомбы»
 KEEP_BACKUPS = 5
-SQLITE_MAGIC = b"SQLite format 3\x00"
 RESTART_DELAY = 1.5  # сек: успеть отправить сообщение перед перезапуском
 
 _lock = asyncio.Lock()  # одна операция с базой за раз (два админа одновременно не смешают импорт)
@@ -53,76 +56,58 @@ class DbStates(StatesGroup):
 
 
 def _db_path() -> str:
-    return make_url(settings.DATABASE_URL).database or ""
+    path = settings.sqlite_path
+    if path is None:
+        raise ValueError("Нужна файловая база SQLite")
+    return str(path)
 
 
-def _work_dir(name: str) -> str:
-    path = os.path.join(settings.DATA_DIR, name)
-    os.makedirs(path, exist_ok=True)
-    return path
+def _data_file(name: str) -> str:
+    return os.path.join(settings.DATA_DIR, name)
 
 
 def _stamp() -> str:
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
 
 def _snapshot(dest: str) -> None:
     """Целостная копия живой базы (включая изменения из журнала WAL)."""
-    src = sqlite3.connect(_db_path(), timeout=30)
-    try:
-        dst = sqlite3.connect(dest)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    copy_sqlite(_db_path(), dest)
 
 
 def _restore(src_path: str) -> None:
-    """Записывает содержимое src_path в живую базу через backup API — атомарно для читателей:
-    при ошибке база остаётся прежней."""
-    src = sqlite3.connect(src_path)
-    try:
-        dst = sqlite3.connect(_db_path(), timeout=30)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    """Атомарно обновляет содержимое открытой БД через транзакцию SQLite."""
+    dst = _db_path()
+    with closing(open_sqlite(dst, mode="ro")) as conn:
+        conn.execute("PRAGMA schema_version").fetchone()
+    copy_sqlite(src_path, dst, destination_mode="rw")
 
 
 def _stats(path: str, full_check: bool = True) -> dict:
     """Проверяет, что файл — целая база этого бота, и считает основные данные. ValueError — нет.
-    full_check=False — без integrity_check (для живой базы на экране: быстро и не зависит от её состояния)."""
-    with open(path, "rb") as f:
-        if f.read(16) != SQLITE_MAGIC:
-            raise ValueError("это не база SQLite")
-    con = sqlite3.connect(path)
+    full_check=False пропускает integrity_check для быстрого отображения живой базы."""
     try:
-        if full_check and con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise ValueError("файл базы повреждён (integrity_check)")
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        missing = REQUIRED_TABLES - tables
-        if missing:
-            raise ValueError("это база не от этого бота — нет таблиц: " + ", ".join(sorted(missing)))
+        with closing(open_sqlite(path, mode="ro")) as con:
+            if full_check and con.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok":
+                raise ValueError("файл базы повреждён (integrity_check)")
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            missing = REQUIRED_TABLES - tables
+            if missing:
+                raise ValueError("это база не от этого бота — нет таблиц: " + ", ".join(sorted(missing)))
 
-        def count(table: str) -> int:
-            return con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in tables else 0
+            def count(table: str) -> int:
+                return con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in tables else 0
 
-        return {
-            "users": count("users"),
-            "payments": count("payments"),
-            "accounts": count("mtproto_accounts"),
-            "searches": count("searches_history"),
-            "traps": count("nickname_traps"),
-            "stock": count("free_names"),
-        }
+            return {
+                "users": count("users"),
+                "payments": count("payments"),
+                "accounts": count("mtproto_accounts"),
+                "searches": count("searches_history"),
+                "traps": count("nickname_traps"),
+                "stock": count("free_names"),
+            }
     except sqlite3.DatabaseError as e:
         raise ValueError(f"файл не читается как база: {e}") from e
-    finally:
-        con.close()
 
 
 def _gunzip(src: str, dest: str) -> None:
@@ -150,14 +135,69 @@ def _remove(*paths: str) -> None:
 
 
 def _backups() -> list[str]:
-    folder = _work_dir("backups")
-    files = [os.path.join(folder, f) for f in os.listdir(folder) if f.startswith("before_import_") and f.endswith(".db")]
-    return sorted(files)
+    return sorted(str(path) for path in Path(settings.DATA_DIR).glob("before_import_*.db") if path.is_file())
 
 
 def _trim_backups() -> None:
     for path in _backups()[:-KEEP_BACKUPS]:
         _remove(path)
+
+
+def restore_offline(source: str) -> str | None:
+    """Восстанавливает базу из проверенной копии при остановленном боте."""
+    live = Path(_db_path())
+    live.parent.mkdir(parents=True, exist_ok=True)
+    fd, stage = tempfile.mkstemp(prefix="restore_tmp_", suffix=".db", dir=settings.DATA_DIR)
+    os.close(fd)
+    unpacked = stage + ".unpacked"
+    try:
+        with open(source, "rb") as file:
+            compressed = file.read(2) == b"\x1f\x8b"
+        if compressed:
+            _gunzip(source, unpacked)
+            source = unpacked
+        _stats(source)
+        copy_sqlite(source, stage)
+        _stats(stage)
+        try:
+            check_existing_file(live)
+        except CorruptSQLiteFile:
+            return _replace_corrupt_file(live, stage)
+        if not live.exists():
+            os.replace(stage, live)
+            return None
+        backup = _data_file(f"before_import_{_stamp()}.db")
+        try:
+            _snapshot(backup)
+            _stats(backup)
+            _restore(stage)
+        except Exception:
+            _remove(backup)
+            raise
+        return backup
+    finally:
+        _remove(stage, unpacked)
+
+
+def _replace_corrupt_file(live: Path, stage: str) -> str:
+    backup = _data_file(f"damaged_{_stamp()}_{live.name}")
+    sidecars = [suffix for suffix in SIDECARS if Path(str(live) + suffix).exists()]
+    if live.exists():
+        shutil.copy2(live, backup)
+    for suffix in sidecars:
+        shutil.copy2(str(live) + suffix, backup + suffix)
+
+    removed = []
+    try:
+        for suffix in sidecars:
+            os.unlink(str(live) + suffix)
+            removed.append(suffix)
+        os.replace(stage, live)
+    except OSError:
+        for suffix in removed:
+            shutil.copy2(backup + suffix, str(live) + suffix)
+        raise
+    return backup if Path(backup).exists() else backup + sidecars[0]
 
 
 def _fmt_stats(s: dict) -> str:
@@ -205,8 +245,8 @@ async def _screen() -> tuple[str, object]:
 
 @router.callback_query(F.data == "adm:db")
 async def db_menu(call: CallbackQuery, state: FSMContext) -> None:
-    if not IS_SQLITE:
-        await call.answer("Экспорт и импорт работают только с SQLite", show_alert=True)
+    if settings.sqlite_path is None:
+        await call.answer("Экспорт и импорт работают только с файловой базой SQLite", show_alert=True)
         return
     await state.clear()
     await call.answer()
@@ -220,7 +260,7 @@ async def db_export(call: CallbackQuery, bot: Bot) -> None:
         return
     async with _lock:
         await call.answer("⏳ Готовлю копию базы…")
-        tmp = os.path.join(_work_dir("export_tmp"), f"bot_{_stamp()}.db")
+        tmp = _data_file(f"export_tmp_bot_{_stamp()}.db")
         packed = tmp + ".gz"
         try:
             await asyncio.to_thread(_snapshot, tmp)
@@ -230,7 +270,7 @@ async def db_export(call: CallbackQuery, bot: Bot) -> None:
                 data = f.read()
             await bot.send_document(
                 call.from_user.id,
-                BufferedInputFile(data, filename=os.path.basename(packed)),
+                BufferedInputFile(data, filename=os.path.basename(packed).removeprefix("export_tmp_")),
                 caption=(
                     f"💾 <b>Копия базы</b> · {datetime.now():%d.%m.%Y %H:%M}\n\n{_fmt_stats(stats)}\n\n"
                     "⚠️ В файле сессии аккаунтов пула (полный доступ к ним) и данные пользователей — "
@@ -267,8 +307,7 @@ async def db_import_file(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     old = (await state.get_data()).get("import_path")
     _remove(old)
-    folder = _work_dir("import_tmp")
-    raw = os.path.join(folder, f"upload_{_stamp()}_{message.from_user.id}")
+    raw = _data_file(f"import_tmp_{_stamp()}_{message.from_user.id}")
     path = raw + ".db"
     wait = await message.answer("⏳ Проверяю файл…")
     try:
@@ -325,9 +364,10 @@ async def _replace_and_restart(
 ) -> None:
     """Сохраняет текущую базу, записывает source в живую базу и перезапускает бота.
     on_done вызывается только после успешной замены."""
-    backup = os.path.join(_work_dir("backups"), f"before_import_{_stamp()}.db")
-    await asyncio.to_thread(_snapshot, backup)
+    backup = _data_file(f"before_import_{_stamp()}.db")
     try:
+        await asyncio.to_thread(_snapshot, backup)
+        await asyncio.to_thread(_stats, backup)
         await asyncio.to_thread(_restore, source)
     except Exception:
         _remove(backup)  # замена не прошла — база прежняя, эта копия не нужна
@@ -410,28 +450,48 @@ async def db_undo(call: CallbackQuery, dispatcher: Dispatcher) -> None:
     last = backups[-1]
     async with _lock:
         await call.answer("⏳ Откатываю…")
-        tmp = last + ".restore"
         try:
-            # Копия: сама резервная копия остаётся нетронутой, а перед откатом сохранится текущая база
-            shutil.copyfile(last, tmp)
-            await asyncio.to_thread(_stats, tmp)
-            # Использованную копию удаляем только после успешной замены — иначе следующий откат
-            # снова вернул бы её же
-            await _replace_and_restart(call, dispatcher, tmp, "откат импорта", on_done=lambda: _remove(last))
+            await asyncio.to_thread(_stats, last)
+            await _replace_and_restart(call, dispatcher, last, "откат импорта", on_done=lambda: _remove(last))
         except Exception as e:
             log.exception("Откат импорта не удался")
             await call.message.answer(f"⚠️ Откат не удался, база осталась прежней: {e}")
-        finally:
-            _remove(tmp)
 
 
 def cleanup_tmp() -> None:
-    """Удаляет брошенные временные файлы экспорта/импорта (старше часа) — вызывается при запуске."""
-    for name in ("export_tmp", "import_tmp"):
-        folder = os.path.join(settings.DATA_DIR, name)
-        if not os.path.isdir(folder):
+    """Переносит старые резервные копии и чистит временные файлы при запуске."""
+    data_dir = Path(settings.DATA_DIR)
+    backups = data_dir / "backups"
+    if not backups.is_symlink():
+        for source in backups.glob("before_import_*.db"):
+            if not source.is_file() or source.is_symlink():
+                continue
+            dest = data_dir / source.name
+            if dest.exists() or dest.is_symlink():
+                dest = data_dir / f"{source.stem}_{_stamp()}.db"
+            source.rename(dest)
+
+    cutoff = time.time() - 3600
+    temp_folders = ("export_tmp", "import_tmp")
+    for name in (*temp_folders, "restore_tmp", "mtproto_upload"):
+        for path in data_dir.glob(f"{name}_*"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    _remove(str(path))
+            except FileNotFoundError:
+                continue
+
+    # Ожидание импорта хранится в памяти, старые временные файлы после перезапуска не нужны.
+    legacy_patterns = {"export_tmp": "bot_*.db*", "import_tmp": "upload_*"}
+    for name, pattern in legacy_patterns.items():
+        folder = data_dir / name
+        if folder.is_symlink():
             continue
-        for f in os.listdir(folder):
-            p = os.path.join(folder, f)
-            if time.time() - os.path.getmtime(p) > 3600:
-                _remove(p)
+        for path in folder.glob(pattern):
+            if path.is_file():
+                _remove(str(path))
+    for folder in (backups, *(data_dir / name for name in legacy_patterns)):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass

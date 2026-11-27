@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timedelta
 
@@ -462,29 +463,34 @@ async def recently_checked_by_user(session: AsyncSession, user_id: int, since_ho
 # ───────────────────────── traps ─────────────────────────
 
 
+# Ловушки одного пользователя ставятся по очереди: двойное нажатие не создаст две ловушки на один ник
+_trap_locks: dict[int, asyncio.Lock] = {}
+
+
 async def add_trap(session: AsyncSession, user_id: int, username: str, networks: str = "tg") -> NicknameTrap | None:
     """Новая ловушка. None — на этот ник уже есть активная и в ней уже есть все эти сети."""
-    exists = await session.scalar(
-        select(NicknameTrap).where(
-            NicknameTrap.user_id == user_id,
-            func.lower(NicknameTrap.target_username) == username.lower(),
-            NicknameTrap.is_active.is_(True),
+    async with _trap_locks.setdefault(user_id, asyncio.Lock()):
+        exists = await session.scalar(
+            select(NicknameTrap).where(
+                NicknameTrap.user_id == user_id,
+                func.lower(NicknameTrap.target_username) == username.lower(),
+                NicknameTrap.is_active.is_(True),
+            )
         )
-    )
-    if exists:
-        # Дополняем сети существующей ловушки, а не заводим вторую на тот же ник
-        old = [n for n in (exists.networks or "tg").split(",") if n]
-        new = [n for n in networks.split(",") if n]
-        added = [n for n in new if n not in old]
-        if not added:
-            return None
-        exists.networks = ",".join(old + added)
+        if exists:
+            # Дополняем сети существующей ловушки, а не заводим вторую на тот же ник
+            old = [n for n in (exists.networks or "tg").split(",") if n]
+            new = [n for n in networks.split(",") if n]
+            added = [n for n in new if n not in old]
+            if not added:
+                return None
+            exists.networks = ",".join(old + added)
+            await session.commit()
+            return exists
+        trap = NicknameTrap(user_id=user_id, target_username=username, networks=networks)
+        session.add(trap)
         await session.commit()
-        return exists
-    trap = NicknameTrap(user_id=user_id, target_username=username, networks=networks)
-    session.add(trap)
-    await session.commit()
-    return trap
+        return trap
 
 
 async def get_user_traps(session: AsyncSession, user_id: int) -> list[NicknameTrap]:
@@ -590,8 +596,6 @@ async def activate_promocode(session: AsyncSession, user: User, code: str) -> tu
         return False, "❌ Промокод не найден или отключён."
     if promo.expires_at and promo.expires_at < utcnow():
         return False, "⌛️ Срок действия промокода истёк."
-    if promo.activations_count >= promo.max_activations:
-        return False, "😔 Лимит активаций промокода исчерпан."
     used = await session.scalar(
         select(PromocodeActivation).where(
             PromocodeActivation.promocode_id == promo.id, PromocodeActivation.user_id == user.tg_id
@@ -601,7 +605,16 @@ async def activate_promocode(session: AsyncSession, user: User, code: str) -> tu
         return False, "⚠️ Вы уже активировали этот промокод."
 
     value, reward_type = promo.reward_value, promo.reward_type
-    promo.activations_count += 1
+    # Счётчик активаций растёт атомарно в базе и только пока не достиг лимита:
+    # два одновременных пользователя не превысят max_activations
+    res = await session.execute(
+        update(Promocode)
+        .where(Promocode.id == promo.id, Promocode.activations_count < promo.max_activations)
+        .values(activations_count=Promocode.activations_count + 1)
+    )
+    if res.rowcount != 1:
+        await session.rollback()
+        return False, "😔 Лимит активаций промокода исчерпан."
     session.add(PromocodeActivation(promocode_id=promo.id, user_id=user.tg_id))
     try:
         if reward_type == "premium_days":
@@ -770,22 +783,27 @@ async def delete_mtproto_account(session: AsyncSession, name: str) -> bool:
 # ───────────────────────── battle ─────────────────────────
 
 
+# Голоса одного пользователя идут по очереди: двойное нажатие не запишет голос в пару дважды
+_vote_locks: dict[int, asyncio.Lock] = {}
+
+
 async def add_battle_vote(session: AsyncSession, user_id: int, winner: str, loser: str) -> bool:
     """Один голос пользователя на пару ников. False — уже голосовал."""
-    voted = await session.scalar(
-        select(BattleVote.id).where(
-            BattleVote.user_id == user_id,
-            or_(
-                (BattleVote.winner == winner) & (BattleVote.loser == loser),
-                (BattleVote.winner == loser) & (BattleVote.loser == winner),
-            ),
+    async with _vote_locks.setdefault(user_id, asyncio.Lock()):
+        voted = await session.scalar(
+            select(BattleVote.id).where(
+                BattleVote.user_id == user_id,
+                or_(
+                    (BattleVote.winner == winner) & (BattleVote.loser == loser),
+                    (BattleVote.winner == loser) & (BattleVote.loser == winner),
+                ),
+            )
         )
-    )
-    if voted:
-        return False
-    session.add(BattleVote(user_id=user_id, winner=winner, loser=loser))
-    await session.commit()
-    return True
+        if voted:
+            return False
+        session.add(BattleVote(user_id=user_id, winner=winner, loser=loser))
+        await session.commit()
+        return True
 
 
 async def battle_pair_stats(session: AsyncSession, a: str, b: str) -> tuple[int, int]:

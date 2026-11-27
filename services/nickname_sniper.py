@@ -3,10 +3,11 @@ import logging
 from collections import defaultdict
 
 from aiogram import Bot
+from sqlalchemy import update
 
 from database import crud
 from database.base import session_maker
-from database.models import utcnow
+from database.models import NicknameTrap, utcnow
 from services import social_checker
 from services.username_checker import UsernameChecker
 
@@ -41,35 +42,62 @@ async def run_sniper_cycle(bot: Bot, checker: UsernameChecker) -> None:
         if not traps:
             return
 
-        by_target = defaultdict(list)  # (сеть, ник) -> ловушки
+        by_target = defaultdict(list)  # (сеть, ник) -> ID ловушек
         for trap in traps:
             user = await crud.get_user(session, trap.user_id)
             if not user or user.is_banned or not crud.premium_active(user):
                 continue
             for net in trap_networks(trap):
-                by_target[(net, trap.target_username.lower())].append(trap)
+                by_target[(net, trap.target_username.lower())].append(trap.id)
 
-        targets = list(by_target)
-        free: set[tuple[str, str]] = set()
-        for i in range(0, len(targets), 10):
-            chunk = targets[i : i + 10]
-            results = await asyncio.gather(*(_check(checker, net, name) for net, name in chunk), return_exceptions=True)
-            free |= {t for t, ok in zip(chunk, results) if ok is True}
+    targets = list(by_target)
+    if not targets:
+        return
+    free = []
+    for i in range(0, len(targets), 10):
+        chunk = targets[i : i + 10]
+        results = await asyncio.gather(*(_check(checker, net, name) for net, name in chunk), return_exceptions=True)
+        free.extend(target for target, ok in zip(chunk, results) if ok is True)
 
-        now = utcnow()
-        for trap in {t for ts in by_target.values() for t in ts}:
-            trap.last_checked_at = now
-        for net, name in free:
-            for trap in by_target[(net, name)]:
-                trap.freed = ",".join(filter(None, [trap.freed, net]))
-                if not trap_networks(trap):
-                    trap.is_active = False
-                    trap.notified_at = now
-                await _notify(bot, trap.user_id, net, trap.target_username)
+    checked_ids = list({trap_id for ids in by_target.values() for trap_id in ids})
+    now = utcnow()
+    async with session_maker() as session:
+        for start in range(0, len(checked_ids), 500):
+            await session.execute(
+                update(NicknameTrap)
+                .where(NicknameTrap.id.in_(checked_ids[start : start + 500]))
+                .values(last_checked_at=now)
+            )
+        await session.commit()
+
+    for net, name in free:
+        for trap_id in by_target[(net, name)]:
+            await _notify_trap(bot, trap_id, net)
+
+
+async def _notify_trap(bot: Bot, trap_id: int, net: str) -> None:
+    async with session_maker() as session:
+        trap = await session.get(NicknameTrap, trap_id)
+        if not trap or not trap.is_active or net not in trap_networks(trap):
+            return
+        owner = await crud.get_user(session, trap.user_id)
+        if not owner or owner.is_banned or not crud.premium_active(owner):
+            return
+        # Отправка в Telegram может затянуться. Закрываем транзакцию перед сетевым запросом.
+        await session.commit()
+        if not await _notify(bot, trap.user_id, net, trap.target_username):
+            return
+        trap = await session.get(NicknameTrap, trap_id, populate_existing=True)
+        if not trap or not trap.is_active or net not in trap_networks(trap):
+            return
+        trap.freed = ",".join(filter(None, [trap.freed, net]))
+        if not trap_networks(trap):
+            trap.is_active = False
+            trap.notified_at = utcnow()
         await session.commit()
 
 
-async def _notify(bot: Bot, user_id: int, net: str, name: str) -> None:
+async def _notify(bot: Bot, user_id: int, net: str, name: str) -> bool:
     where = social_checker.icon(net) + " " + social_checker.ALL[net].title
     try:
         await bot.send_message(
@@ -82,3 +110,5 @@ async def _notify(bot: Bot, user_id: int, net: str, name: str) -> None:
         )
     except Exception as e:
         log.info("Снайпер: не удалось уведомить %s: %s", user_id, e)
+        return False
+    return True

@@ -26,19 +26,21 @@ BATTLE_POOL = [
 
 async def safe_edit(
     event: CallbackQuery | Message, text: str, kb: InlineKeyboardMarkup | None = None, banner: str | None = None
-) -> None:
+) -> Message:
     """Редактирует сообщение колбэка, а при невозможности — отправляет новое. banner — баннер раздела над текстом."""
     lp = preview(banner)
-    if isinstance(event, CallbackQuery):
-        try:
-            await event.message.edit_text(text, reply_markup=kb, link_preview_options=lp)
-            return
-        except Exception as e:
-            if "message is not modified" in str(e):
-                return
-        await event.message.answer(text, reply_markup=kb, link_preview_options=lp)
-    else:
-        await event.answer(text, reply_markup=kb, link_preview_options=lp)
+    if isinstance(event, Message):
+        return await event.answer(text, reply_markup=kb, link_preview_options=lp)
+    target = event.message
+    if not isinstance(target, Message):
+        chat_id = target.chat.id if target is not None else event.from_user.id
+        return await event.bot.send_message(chat_id, text, reply_markup=kb, link_preview_options=lp)
+    try:
+        await target.edit_text(text, reply_markup=kb, link_preview_options=lp)
+    except Exception as error:
+        if "message is not modified" not in str(error):
+            return await target.answer(text, reply_markup=kb, link_preview_options=lp)
+    return target
 
 
 async def send_screen(message: Message, screen: tuple) -> None:

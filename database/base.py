@@ -1,11 +1,12 @@
+import asyncio
 import logging
-import os
 
-from sqlalchemy import event, inspect, make_url, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
 from config import settings
+from database.sqlite_storage import CorruptSQLiteFile, check_existing_file
 
 log = logging.getLogger(__name__)
 
@@ -15,9 +16,6 @@ class Base(DeclarativeBase):
 
 
 IS_SQLITE = settings.DATABASE_URL.startswith("sqlite")
-if IS_SQLITE:
-    db_file = make_url(settings.DATABASE_URL).database or ""
-    os.makedirs(os.path.dirname(db_file) or ".", exist_ok=True)
 
 engine = create_async_engine(settings.DATABASE_URL, echo=False, pool_pre_ping=True)
 session_maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -29,12 +27,12 @@ if IS_SQLITE:
     def _sqlite_pragmas(dbapi_conn, _):
         # WAL: чтение не блокирует запись; busy_timeout: ждём вместо ошибки «database is locked»
         cur = dbapi_conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL")
-        cur.execute("PRAGMA synchronous=NORMAL")
-        # 30 с: при наплыве пользователей очередь на запись бывает дольше 5 с (нагрузочный тест:
-        # 600 одновременных записей — с 5 с падало 267, с 30 с — ни одной)
-        cur.execute("PRAGMA busy_timeout=30000")
-        cur.close()
+        try:
+            cur.execute("PRAGMA busy_timeout=30000")
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cur.close()
 
 
 def _add_missing_columns(conn) -> None:
@@ -60,6 +58,18 @@ def _add_missing_columns(conn) -> None:
 async def init_db() -> None:
     from database import models  # noqa: F401  (регистрация таблиц)
     from database.crud import ensure_default_settings
+
+    path = settings.sqlite_path
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(check_existing_file, path)
+        except CorruptSQLiteFile as error:
+            raise RuntimeError(
+                f"SQLite {path}: {error}. Для восстановления из копии при остановленном "
+                "боте используйте python bot.py --restore-db ПУТЬ_К_КОПИИ."
+            ) from error
+        log.info("База SQLite: %s", path)
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

@@ -1,6 +1,8 @@
+import argparse
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 
 from aiogram import Bot, Dispatcher
@@ -114,8 +116,6 @@ async def premium_reminders(bot: Bot, session) -> None:
 
 
 async def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -211,6 +211,23 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--restore-db", metavar="BACKUP",
+        help="restore a SQLite .db or .db.gz while the bot is stopped",
+    )
+    args = parser.parse_args()
+    if args.restore_db:
+        try:
+            previous = admin_db.restore_offline(args.restore_db)
+        except (OSError, ValueError, sqlite3.DatabaseError) as error:
+            parser.exit(1, f"Ошибка восстановления SQLite: {error}\n")
+        print(f"SQLite восстановлена: {settings.sqlite_path}")
+        if previous:
+            print(f"Предыдущие файлы сохранены: {previous}")
+        sys.exit(0)
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):

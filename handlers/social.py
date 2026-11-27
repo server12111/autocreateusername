@@ -20,6 +20,7 @@ from handlers.search import (
     _premium_gate,
     _refund,
     _reserve_search,
+    _show_result,
     _tick,
     _trap_select_text,
     _wait_message,
@@ -90,6 +91,9 @@ async def social_check_input(message: Message, user: User, state: FSMContext, ch
 async def social_of_found(call: CallbackQuery, user: User, state: FSMContext, checker: UsernameChecker) -> None:
     """Кнопка «🌐 Соцсети» под найденным ником: где ещё он свободен."""
     name = call.data.split(":", 2)[2]
+    if not isinstance(call.message, Message):
+        await call.answer("Сообщение не найдено — проверьте ник через «🔎 Проверить ник»", show_alert=True)
+        return
     left = CHECK_COOLDOWN - (time.monotonic() - _last_check.get(user.tg_id, 0))
     if left > 0:
         await call.answer(f"⏱ Подождите {math.ceil(left)} сек", show_alert=True)
@@ -120,7 +124,7 @@ async def _social_report(target: Message, user: User, state: FSMContext, checker
     kb.button(text="🔎 Проверить другой", callback_data="soc:check")
     kb.button(text="🔙 Назад", callback_data="menu:social")
     kb.adjust(1)
-    await wait.edit_text(text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
+    await _show_result(wait, text, reply_markup=kb.as_markup(), disable_web_page_preview=True)
 
 
 @router.callback_query(F.data == "soc:trap")
@@ -201,7 +205,12 @@ async def _find_everywhere(
     order = [c for c in inline.FIND_NETWORKS if c in selected]
     titles = ", ".join(social_checker.ALL[c].title for c in order)
     wait_text = f"⏳ <b>Ищу ник, свободный в: {titles}</b>\n\nГенерирую варианты и проверяю их…"
-    msg = await _wait_message(call, wait_text)
+    try:
+        msg = await _wait_message(call, wait_text)
+    except Exception:
+        log.exception("Не удалось показать сообщение поиска")
+        await _refund(session, user, source)
+        return
     ticker = asyncio.create_task(_tick(msg, wait_text))
     socials = [c for c in order if c != "tg"]
     found, likely = None, False
@@ -210,7 +219,9 @@ async def _find_everywhere(
         deadline = time.monotonic() + FIND_SECONDS
         while not found and time.monotonic() < deadline:
             batch = []
-            while len(batch) < 12:
+            tries = 0
+            while len(batch) < 12 and tries < 500:  # страховка от бесконечного цикла генерации
+                tries += 1
                 n = generate_nice(6)
                 if n not in seen:
                     seen.add(n)
@@ -240,7 +251,8 @@ async def _find_everywhere(
         kb.button(text="⚙️ Выбрать сети", callback_data="soc:find")
         kb.button(text="🔙 Назад", callback_data="menu:social")
         kb.adjust(1)
-        await msg.edit_text(
+        await _show_result(
+            msg,
             f"😔 За полторы минуты не нашлось ника, свободного сразу в: {titles}.\n\n"
             "Попробуйте ещё раз или снимите галочку с какой-нибудь сети",
             reply_markup=kb.as_markup(),
@@ -252,7 +264,10 @@ async def _find_everywhere(
     row = await crud.add_search(session, user.tg_id, found, "tg" in order, True, status)
     user.total_searches_done += 1
     await session.commit()
-    await notify_referrer(call.bot, session, user)
+    try:
+        await notify_referrer(call.bot, session, user)
+    except Exception:
+        log.exception("Не удалось засчитать реферала")  # результат поиска важнее — показываем дальше
     statuses = {c: ("free", social_checker.STATUS_MARK["free"]) for c in order}
     if likely:
         statuses["tg"] = ("unknown", "🟡 вероятно свободен")
@@ -261,7 +276,8 @@ async def _find_everywhere(
     kb.button(text="⚙️ Выбрать сети", callback_data="soc:find")
     kb.button(text="🔙 Назад", callback_data="menu:social")
     kb.adjust(2, 1, 1)
-    await msg.edit_text(
+    await _show_result(
+        msg,
         f"🎉 <b>@{found}</b> свободен в: {titles}!\n\n{format_statuses(found, statuses)}\n\n"
         "⚡️ Занимайте скорее, пока не забрали" + (LIKELY_NOTE if likely else ""),
         reply_markup=kb.as_markup(),

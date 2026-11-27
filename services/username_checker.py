@@ -33,7 +33,8 @@ SUFFIXES = ["ix", "ex", "ox", "io", "ia", "on", "en", "ax", "yx", "us", "ro", "k
 
 
 def normalize(username: str) -> str:
-    return username.strip().lstrip("@").split("/")[-1].strip()
+    # rstrip("/"): ссылка вида https://t.me/user/ без него давала бы пустую строку
+    return username.strip().lstrip("@").rstrip("/").split("/")[-1].strip()
 
 
 def is_valid_username(username: str) -> bool:

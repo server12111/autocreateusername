@@ -247,7 +247,10 @@ class MTProtoPool:
         async with session_maker() as s:
             known = {a.name for a in await crud.list_mtproto_accounts(s)}
             for file in sorted(os.listdir(self.sessions_dir)):
-                if not file.endswith(".session") or file in known:
+                if (
+                    not file.endswith(".session") or file in known
+                    or file == "bot_mtproto.session" or file.startswith("mtproto_upload_")
+                ):
                     continue
                 session_string = self._read_session_file(os.path.join(self.sessions_dir, file))
                 if session_string:

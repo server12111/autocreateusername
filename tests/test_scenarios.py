@@ -1,0 +1,221 @@
+"""Сценарные тесты: начисление покупок, скидки, реферальные награды, воронка соцсетей."""
+
+import asyncio
+from datetime import timedelta
+
+from config import PREMIUM_PLANS, REF_TIERS
+from database import crud
+from database.base import session_maker
+from database.models import utcnow
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def make_user(uid=5001, **kw):
+    async def _make():
+        async with session_maker() as s:
+            user, _ = await crud.get_or_create_user(s, type("T", (), {**{
+                "id": uid, "username": kw.get("username"), "first_name": "Тест",
+                "language_code": "ru", "is_premium": False}}, {})())
+            return user
+    return run(_make())
+
+
+class TgUser:
+    def __init__(self, uid, username=None):
+        self.id = uid
+        self.username = username
+        self.first_name = "Тест"
+        self.language_code = "ru"
+        self.is_premium = False
+
+
+# ───────────────────────── покупки ─────────────────────────
+
+def test_grant_search_pack():
+    async def flow():
+        async with session_maker() as s:
+            u = await crud.get_user(s, 5001)
+            if not u:
+                u, _ = await crud.get_or_create_user(s, TgUser(5001))
+            assert await crud.stage_payment(s, u.tg_id, "s10", 49, "stars-s10-1") is True
+            from services.payment_service import _grant
+            text = await _grant(s, u, "s10", "49 ⭐️", "stars-s10-1")
+            assert "10 поисков" in text
+        async with session_maker() as s:
+            u = await crud.get_user(s, 5001)
+            assert u.paid_searches_left == 10
+    run(flow())
+
+
+def test_grant_premium_receipt_and_discount_reset():
+    async def flow():
+        async with session_maker() as s:
+            u, _ = await crud.get_or_create_user(s, TgUser(5002))
+            u.discount_pct = 20
+            u.discount_until = utcnow() + timedelta(hours=10)
+            await s.commit()
+            assert await crud.stage_payment(s, u.tg_id, "p30", 299, "stars-p30-1") is True
+            from services.payment_service import _grant
+            text = await _grant(s, u, "p30", "299 ⭐️", "stars-p30-1")
+            assert "Premium" in text
+            assert u.discount_pct == 0 and u.discount_until is None  # скидка одноразовая
+        async with session_maker() as s:
+            u = await crud.get_user(s, 5002)
+            assert crud.premium_active(u)
+            assert u.premium_until - utcnow() > timedelta(days=29)
+    run(flow())
+
+
+def test_user_price_discount_math():
+    from services.payment_service import apply_discount, apply_discount_usd, user_price
+    from database.models import utcnow as _now
+
+    assert apply_discount(299, 0) == 299
+    assert apply_discount(299, 20) == 239  # round(299*0.8)
+    assert apply_discount(25, 20) == 20    # min 1
+    assert apply_discount_usd("3.69", 0) == "3.69"
+    assert apply_discount_usd("3.69", 50) == "1.85"
+    assert apply_discount_usd("0.01", 50) == "0.01"  # не ноль
+
+    class FakeUser:
+        tg_id = 1
+        discount_pct = 20
+        discount_until = _now() + timedelta(hours=5)
+    stars, usd, pct = user_price("p30", FakeUser())
+    assert pct == 20 and stars == apply_discount(299, 20) and usd == apply_discount_usd("3.69", 20)
+
+    class ExpiredUser:
+        tg_id = 1
+        discount_pct = 20
+        discount_until = _now() - timedelta(hours=5)
+    assert user_price("p30", ExpiredUser())[2] == 0  # скидка истекла
+    assert user_price("s10", FakeUser())[2] == 0      # скидка только на Premium
+    assert user_price("nope", None) is None
+
+
+def test_validate_pre_checkout_amounts():
+    from services.payment_service import validate_pre_checkout
+
+    class FakeUser:
+        tg_id = 1
+        discount_pct = 0
+        discount_until = None
+    full = PREMIUM_PLANS["p30"][1]
+    assert validate_pre_checkout("p30", full, "XTR", FakeUser())
+    assert not validate_pre_checkout("p30", full + 1, "XTR", FakeUser())
+    assert not validate_pre_checkout("p30", full, "RUB", FakeUser())
+    assert not validate_pre_checkout("unknown", full, "XTR", FakeUser())
+
+
+# ───────────────────────── реферальные награды ─────────────────────────
+
+def test_referral_reward_tiers():
+    """Друзья по одному: награда приходит ровно на пороге REF_TIERS."""
+    referrer_id = 5100
+    async def setup():
+        async with session_maker() as s:
+            await crud.get_or_create_user(s, TgUser(referrer_id))
+    run(setup())
+
+    async def add_friend(n):
+        async with session_maker() as s:
+            friend, _ = await crud.get_or_create_user(s, TgUser(n))
+            friend.referrer_id = referrer_id
+            friend.is_captcha_passed = True
+            friend.total_searches_done = 1
+            await s.commit()
+            return await crud.credit_referral(s, friend)
+
+    rewards = []
+    for i in range(1, REF_TIERS[-1][0] + 1):
+        credited = run(add_friend(5100 + i))
+        rewards.append(credited[1] if credited else "skip")
+    for need, days in REF_TIERS:
+        assert rewards[need - 1] == days, (need, rewards)
+    # На непороговых значениях награды нет
+    for i, r in enumerate(rewards, 1):
+        if i not in {need for need, _ in REF_TIERS}:
+            assert r is None or r == "skip", (i, r)
+
+
+# ───────────────────────── воронка соцсетей ─────────────────────────
+
+def test_free_everywhere_funnel(monkeypatch):
+    from services import social_checker
+
+    calls = []
+
+    async def fake_check(code, name, use_cache=True):
+        calls.append((code, name))
+        if name == "zzzzz":
+            return "free" if code == "x" else "taken"  # zzzzz пройдёт X, но занят в YouTube
+        return "free"  # abcde свободен везде
+
+    monkeypatch.setattr(social_checker, "check", fake_check)
+    out = run(social_checker.free_everywhere(["abcde", "zzzzz"]))
+    assert out == ["abcde"]
+    # Воронка: zzzzz отсеян на YouTube — TikTok для него не проверяется
+    assert ("yt", "zzzzz") in calls and ("tt", "zzzzz") not in calls
+
+
+def test_free_everywhere_no_codes():
+    from services import social_checker
+    # codes пуст — воронка не проверяет ничего, возвращает список как есть
+    assert run(social_checker.free_everywhere(["abcde"], codes=[])) == ["abcde"]
+
+
+# ───────────────────────── apply_limits ─────────────────────────
+
+def test_apply_limits_reads_settings():
+    from services.free_pool import FreeNamePool
+    from services.mtproto_pool import MTProtoPool
+    from services.username_checker import UsernameChecker
+    import bot as bot_main
+
+    async def flow():
+        async with session_maker() as s:
+            await crud.set_setting(s, "acc_interval_sec", "3")
+            await crud.set_setting(s, "acc_hour_limit", "150")
+            await crud.set_setting(s, "pool_target_5", "42")
+            await crud.set_setting(s, "pool_target_6", "24")
+        checker = UsernameChecker(MTProtoPool("no_dir", 0, ""))
+        pool = FreeNamePool(checker)
+        checker.pool.interval = 2
+        checker.pool.hour_limit = 300
+        pool.TARGET = {5: 500, 6: 500}
+        await bot_main.apply_limits(checker.pool, pool)
+        assert checker.pool.interval == 3
+        assert checker.pool.hour_limit == 150
+        assert pool.TARGET == {5: 42, 6: 24}
+        # Границы: нули и мусор
+        await crud.set_setting(s, "acc_interval_sec", "0")
+        await crud.set_setting(s, "acc_hour_limit", "0")
+        await bot_main.apply_limits(checker.pool, pool)
+        assert checker.pool.interval == 1   # max(1, 0)
+        assert checker.pool.hour_limit == 10  # max(10, 0)
+
+    run(flow())
+
+
+def test_cleanup_old_records_keeps_saved():
+    async def flow():
+        async with session_maker() as s:
+            u, _ = await crud.get_or_create_user(s, TgUser(5200))
+            old = utcnow() - timedelta(days=40)
+            from database.models import SearchHistory
+            s.add(SearchHistory(user_id=u.tg_id, username_query="oldfree", is_available_tg=True,
+                                is_available_fragment=True, status_detail="free", created_at=old))
+            s.add(SearchHistory(user_id=u.tg_id, username_query="oldsaved", is_saved=True, created_at=old))
+            await s.commit()
+            removed = await crud.cleanup_old_records(s, days=30)
+            assert removed["history"] >= 1
+            rows = (await s.scalars(
+                select(SearchHistory).where(SearchHistory.user_id == u.tg_id))).all()
+            names = [r.username_query for r in rows]
+            assert "oldsaved" in names        # сохранённые не удаляются
+            assert "oldfree" not in names     # старые несохранённые удалены
+    from sqlalchemy import select
+    run(flow())

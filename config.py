@@ -1,14 +1,25 @@
+from pathlib import Path
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
+
+PROJECT_DIR = Path(__file__).resolve().parent
+HOST_APP_DIR = Path("/app")
+HOST_DATA_DIR = HOST_APP_DIR / "data"
+RESERVED_DATA_PREFIXES = (
+    "before_import_", "damaged_", "export_tmp_", "import_tmp_", "restore_tmp_", "mtproto_upload_",
+)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_DIR / ".env", env_file_encoding="utf-8", extra="ignore",
+    )
 
     BOT_TOKEN: str
     ADMIN_IDS: str = ""
-    # Папка для всех файлов бота (БД, сессия бота). На хостинге — та, что сохраняется при перезапуске,
-    # например на Bothost это /app/data (переменная DATA_DIR)
+    # Локальная папка данных. На Bothost всегда используется /app/data.
     DATA_DIR: str = "data"
     DATABASE_URL: str = ""  # пусто — SQLite в DATA_DIR/bot.db
 
@@ -29,9 +40,38 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _defaults_in_data_dir(self) -> "Settings":
-        if not self.DATABASE_URL:
-            self.DATABASE_URL = f"sqlite+aiosqlite:///{self.DATA_DIR}/bot.db"
+        on_host = (
+            PROJECT_DIR.is_relative_to(HOST_APP_DIR)
+            or Path.cwd() == HOST_APP_DIR
+            or (HOST_DATA_DIR.is_absolute() and HOST_DATA_DIR.is_dir())
+        )
+        data_dir = (HOST_DATA_DIR if on_host else PROJECT_DIR / self.DATA_DIR).resolve()
+        self.DATA_DIR = str(data_dir)
+
+        url = make_url(self.DATABASE_URL) if self.DATABASE_URL else URL.create(
+            "sqlite+aiosqlite", database=str(data_dir / "bot.db"),
+        )
+        if url.get_backend_name() == "sqlite":
+            if url.database not in (None, "", ":memory:"):
+                if url.database.startswith("file:") or url.query.get("uri", "").lower() == "true":
+                    raise ValueError("DATABASE_URL должен указывать путь к файлу SQLite без URI-параметров")
+                path = ((HOST_APP_DIR if on_host else PROJECT_DIR) / url.database).resolve()
+                if path.parent != data_dir:
+                    raise ValueError(f"Файл SQLite должен лежать прямо в {data_dir}: {path}")
+                if path.name.startswith(RESERVED_DATA_PREFIXES) or path.name == "bot_mtproto.session":
+                    raise ValueError(f"Имя {path.name} зарезервировано для служебных файлов")
+                self.DATABASE_URL = url.set(database=str(path)).render_as_string(hide_password=False)
+                return self
+        if on_host:
+            raise ValueError(f"DATABASE_URL должен указывать файл SQLite прямо в {data_dir}")
         return self
+
+    @property
+    def sqlite_path(self) -> Path | None:
+        url = make_url(self.DATABASE_URL)
+        if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
+            return Path(url.database)
+        return None
 
     @property
     def admin_ids(self) -> set[int]:
