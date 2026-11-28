@@ -24,7 +24,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Document, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
@@ -125,6 +125,30 @@ def _gzip(src: str, dest: str) -> None:
         shutil.copyfileobj(fin, fout)
 
 
+async def download_db_import(bot: Bot, doc: Document) -> tuple[str, dict]:
+    """Скачивает и проверяет копию в DATA_DIR. Вызывающая сторона удаляет возвращённый файл."""
+    if doc.file_size and doc.file_size > MAX_UPLOAD:
+        raise ValueError("Файл больше 20 МБ. Пришлите сжатый .db.gz")
+
+    fd, raw = tempfile.mkstemp(prefix="import_tmp_", dir=settings.DATA_DIR)
+    os.close(fd)
+    path = raw + ".db"
+    try:
+        await bot.download(doc, destination=raw)
+        with open(raw, "rb") as file:
+            compressed = file.read(2) == b"\x1f\x8b"
+        if compressed:
+            await asyncio.to_thread(_gunzip, raw, path)
+        else:
+            os.replace(raw, path)
+        return path, await asyncio.to_thread(_stats, path)
+    except BaseException:
+        _remove(path)
+        raise
+    finally:
+        _remove(raw)
+
+
 def _remove(*paths: str) -> None:
     for p in paths:
         try:
@@ -144,7 +168,7 @@ def _trim_backups() -> None:
 
 
 def restore_offline(source: str) -> str | None:
-    """Восстанавливает базу из проверенной копии при остановленном боте."""
+    """Восстанавливает базу из проверенной копии при закрытых соединениях с ней."""
     live = Path(_db_path())
     live.parent.mkdir(parents=True, exist_ok=True)
     fd, stage = tempfile.mkstemp(prefix="restore_tmp_", suffix=".db", dir=settings.DATA_DIR)
@@ -300,40 +324,23 @@ async def db_import_prompt(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(DbStates.wait_file, F.document)
 async def db_import_file(message: Message, state: FSMContext, bot: Bot) -> None:
-    doc = message.document
-    if doc.file_size and doc.file_size > MAX_UPLOAD:
-        await message.answer("⚠️ Файл больше 20 МБ — Telegram не даст боту его скачать. Пришлите сжатый .db.gz",
-                             reply_markup=_kb(("❌ Отмена", "adm:db")))
-        return
-    old = (await state.get_data()).get("import_path")
-    _remove(old)
-    raw = _data_file(f"import_tmp_{_stamp()}_{message.from_user.id}")
-    path = raw + ".db"
     wait = await message.answer("⏳ Проверяю файл…")
     try:
-        await bot.download(doc, destination=raw)
-        with open(raw, "rb") as f:
-            gz = f.read(2) == b"\x1f\x8b"
-        if gz:
-            await asyncio.to_thread(_gunzip, raw, path)
-            _remove(raw)
-        else:
-            os.replace(raw, path)
-        new = await asyncio.to_thread(_stats, path)
-        try:
-            current = _fmt_stats(await asyncio.to_thread(_stats, _db_path(), False))
-        except Exception as e:
-            current = f"⚠️ не читается: {html.escape(str(e))}"
+        path, new = await download_db_import(bot, message.document)
     except ValueError as e:
-        _remove(raw, path)
-        await wait.edit_text(f"⚠️ Этот файл нельзя импортировать: {e}\n\nПришлите другой файл",
+        await wait.edit_text(f"⚠️ Этот файл нельзя импортировать: {html.escape(str(e))}\n\nПришлите другой файл",
                              reply_markup=_kb(("❌ Отмена", "adm:db")))
         return
     except Exception as e:
         log.exception("Импорт базы: не удалось прочитать файл")
-        _remove(raw, path)
-        await wait.edit_text(f"⚠️ Не удалось прочитать файл: {e}", reply_markup=_kb(("❌ Отмена", "adm:db")))
+        await wait.edit_text(f"⚠️ Не удалось прочитать файл: {html.escape(str(e))}",
+                             reply_markup=_kb(("❌ Отмена", "adm:db")))
         return
+    try:
+        current = _fmt_stats(await asyncio.to_thread(_stats, _db_path(), False))
+    except Exception as e:
+        current = f"⚠️ не читается: {html.escape(str(e))}"
+    _remove((await state.get_data()).get("import_path"))
     await state.set_state(None)
     await state.update_data(import_path=path)
     await wait.edit_text(

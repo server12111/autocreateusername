@@ -9,6 +9,7 @@ HOST_APP_DIR = Path("/app")
 HOST_DATA_DIR = HOST_APP_DIR / "data"
 RESERVED_DATA_PREFIXES = (
     "before_import_", "damaged_", "export_tmp_", "import_tmp_", "restore_tmp_", "mtproto_upload_",
+    "recovery_payment_",
 )
 
 

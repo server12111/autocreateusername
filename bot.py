@@ -16,12 +16,14 @@ from config import settings
 from database import crud
 from database.base import engine, init_db, session_maker
 from database.models import msk, utcnow
+from database.sqlite_storage import CorruptSQLiteFile
 from handlers import (
     admin,
     admin_accounts,
     admin_db,
     admin_botohub,
     admin_style,
+    db_recovery,
     nickname_battle,
     profile,
     referrals,
@@ -115,6 +117,22 @@ async def premium_reminders(bot: Bot, session) -> None:
             log.info("Напоминание о Premium не доставлено %s: %r", user.tg_id, e)
 
 
+async def init_with_recovery() -> bool:
+    while True:
+        try:
+            await init_db()
+            return True
+        except CorruptSQLiteFile as error:
+            if not settings.admin_ids:
+                raise RuntimeError("Для восстановления SQLite через Telegram укажите ADMIN_IDS") from error
+            log.warning("%s. Восстановление доступно администраторам через /admin.", error)
+            await engine.dispose()
+            async with Bot(settings.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as repair_bot:
+                repair_bot.session.middleware(RetryAfterMiddleware())
+                if not await db_recovery.run_recovery(repair_bot):
+                    return False
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -123,7 +141,8 @@ async def main() -> None:
     )
     logging.getLogger("telethon").setLevel(logging.WARNING)
 
-    await init_db()
+    if not await init_with_recovery():
+        return
     admin_db.cleanup_tmp()
 
     pool = MTProtoPool(settings.SESSIONS_DIR, settings.API_ID, settings.API_HASH)
@@ -138,6 +157,7 @@ async def main() -> None:
     bot.session.middleware(RetryAfterMiddleware())  # FloodWait Bot API: подождать и повторить
     bot.session.middleware(UiStyleMiddleware())
     checker.bot = bot
+    await db_recovery.replay_payments(bot)
 
     dp = Dispatcher(storage=MemoryStorage())
     dp["pool"] = pool

@@ -65,10 +65,7 @@ async def init_db() -> None:
         try:
             await asyncio.to_thread(check_existing_file, path)
         except CorruptSQLiteFile as error:
-            raise RuntimeError(
-                f"SQLite {path}: {error}. Для восстановления из копии при остановленном "
-                "боте используйте python bot.py --restore-db ПУТЬ_К_КОПИИ."
-            ) from error
+            raise CorruptSQLiteFile(f"SQLite {path}: {error}") from error
         log.info("База SQLite: %s", path)
 
     async with engine.begin() as conn:
