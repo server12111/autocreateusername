@@ -381,6 +381,13 @@ async def search_5(
 async def search_6(
     call: CallbackQuery, session: AsyncSession, user: User, checker: UsernameChecker, name_pool: FreeNamePool
 ) -> None:
+    daily = await crud.six_char_daily_left(session, user)
+    if daily is not None and daily[0] <= 0:
+        await call.answer(
+            f"Дневной лимит 6-символьных ников исчерпан: {daily[1]} в сутки. Попробуйте завтра.",
+            show_alert=True,
+        )
+        return
     await run_search(call, session, user, checker, "6", lambda: generate_nice(6),
                      "Ищу 6-буквенный юзернейм", name_pool, 6)
 
@@ -504,6 +511,18 @@ async def _run_word_search(
         need = min(WORD_LIMIT, daily[0]) - len(found) if daily else WORD_LIMIT - len(found)
         more, done = await checker.find_many([n for _, n in todo], need) if need > 0 else ([], 0)
         found += more
+        if source == "premium":
+            six_daily = await crud.six_char_daily_left(session, user)
+            if six_daily is not None:
+                six_left = six_daily[0]
+                kept = []
+                for item in found:
+                    if len(item.username) == 6 and six_left <= 0:
+                        continue
+                    if len(item.username) == 6:
+                        six_left -= 1
+                    kept.append(item)
+                found = kept
         new_pos = todo[done - 1][0] + 1 if done else pos
         if done == len(todo):
             new_pos = len(names)

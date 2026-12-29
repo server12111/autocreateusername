@@ -47,7 +47,7 @@ class FreeNamePool:
     QUIET_SEC = 15  # столько секунд без пользовательских поисков — бот «простаивает»
     BATCH = 6  # проверок за раз
     PAUSE = 1.0  # пауза между порциями, сек (бережём лимиты t.me и Fragment)
-    LOW_STOCK_THRESHOLD = 300
+    LOW_STOCK_THRESHOLDS = {5: 300, 6: 1000}
 
     def __init__(self, checker: UsernameChecker):
         self.checker = checker
@@ -84,7 +84,8 @@ class FreeNamePool:
             return
         async with session_maker() as s:
             count = await s.scalar(select(func.count()).select_from(FreeName).where(FreeName.length == length)) or 0
-        if count >= self.LOW_STOCK_THRESHOLD:
+        threshold = self.LOW_STOCK_THRESHOLDS.get(length, 300)
+        if count >= threshold:
             self._low_stock_notified.discard(length)
             return
         if length in self._low_stock_notified:
@@ -94,7 +95,7 @@ class FreeNamePool:
             await self._low_stock_notifier(
                 f"⚠️ Запас ников почти закончился\n\n"
                 f"Для ников длиной <b>{length}</b> осталось: <b>{count}</b>\n"
-                f"Порог уведомления: <b>{self.LOW_STOCK_THRESHOLD}</b>. Загрузите новый .txt через админку."
+                f"Порог уведомления: <b>{threshold}</b>. Загрузите новый .txt через админку."
             )
         except Exception:
             log.exception("Не удалось отправить уведомление о маленьком запасе ников")

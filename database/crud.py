@@ -436,6 +436,28 @@ async def found_today(session: AsyncSession, user_id: int) -> int:
     ) or 0
 
 
+async def found_today_by_length(session: AsyncSession, user_id: int, length: int) -> int:
+    """Сколько свободных ников указанной длины пользователь получил сегодня по МСК."""
+    return await session.scalar(
+        select(func.count()).select_from(SearchHistory).where(
+            SearchHistory.user_id == user_id,
+            SearchHistory.status_detail == "free",
+            func.length(SearchHistory.username_query) == length,
+            SearchHistory.created_at >= msk_day_start(),
+        )
+    ) or 0
+
+
+async def six_char_daily_left(session: AsyncSession, user: User) -> tuple[int, int] | None:
+    """Остаток дневного лимита 6-символьных ников для бесплатного или Premium пользователя."""
+    from config import settings as env
+
+    if user.tg_id in env.admin_ids:
+        return None
+    limit = 100 if premium_active(user) else 5
+    return max(0, limit - await found_today_by_length(session, user.tg_id, 6)), limit
+
+
 async def premium_daily_left(session: AsyncSession, user: User) -> tuple[int, int] | None:
     """(осталось сегодня, лимит) для Premium. None — лимит не действует (нет Premium, админ, лимит 0)."""
     from config import settings as env
