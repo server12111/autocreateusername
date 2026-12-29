@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import json
 import logging
 import math
@@ -12,7 +13,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Document, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +51,7 @@ class AdminStates(StatesGroup):
     user_days = State()
     promo_new = State()
     set_value = State()
+    pool_upload = State()
 
 
 SETTING_LABELS = {
@@ -86,6 +88,7 @@ def _home():
     kb = InlineKeyboardBuilder()
     for t, d in [
         ("📊 Статистика", "adm:stats"),
+        ("📥 Загрузить запас ников", "adm:pool:upload"),
         ("📢 Спонсоры (ОП)", "adm:sp"),
         ("🌱 Tgrass", "adm:tg"),
         ("🧩 BotoHub", "adm:bh"),
@@ -142,6 +145,50 @@ async def adm_stats(call: CallbackQuery, session: AsyncSession, pool: MTProtoPoo
     )
     await call.answer()
     await safe_edit(call, text, _kb(("🔄 Обновить", "adm:stats"), ("🩺 Проверка сервисов", "adm:health"), BACK))
+
+
+@router.callback_query(F.data == "adm:pool:upload")
+async def adm_pool_upload(call: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.pool_upload)
+    await call.answer()
+    await safe_edit(
+        call,
+        "📥 <b>ЗАГРУЗКА ЗАПАСА НИКОВ</b>\n\n"
+        "Отправьте <code>.txt</code> файл, по одному нику в строке. Можно с символом @.\n"
+        "Принимаются валидные Telegram-ники длиной 5 или 6 символов.\n"
+        "Перед выдачей каждый ник будет перепроверен.",
+        _kb(("❌ Отмена", "adm:home")),
+    )
+
+
+@router.message(AdminStates.pool_upload, F.document)
+async def adm_pool_upload_file(message: Message, bot: Bot, state: FSMContext, name_pool: FreeNamePool) -> None:
+    document: Document = message.document
+    filename = (document.file_name or "").lower()
+    if not filename.endswith(".txt"):
+        await message.answer("⚠️ Нужен файл с расширением .txt")
+        return
+    if document.file_size and document.file_size > 5 * 1024 * 1024:
+        await message.answer("⚠️ Файл слишком большой. Максимум — 5 МБ")
+        return
+    target = io.BytesIO()
+    try:
+        await bot.download(document, destination=target)
+        text = target.getvalue().decode("utf-8-sig")
+    except (UnicodeDecodeError, ValueError, OSError):
+        await message.answer("⚠️ Не удалось прочитать файл. Сохраните его в UTF-8")
+        return
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        await message.answer("⚠️ Файл пустой")
+        return
+    added, skipped = await name_pool.add_manual_names(lines)
+    await state.clear()
+    await message.answer(
+        f"✅ В запас добавлено: <b>{added}</b>\n"
+        f"Пропущено или уже было: <b>{skipped}</b>",
+        reply_markup=_kb(BACK),
+    )
 
 
 def _resolver_reason(checker: UsernameChecker) -> str:

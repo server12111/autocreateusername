@@ -23,7 +23,14 @@ from sqlalchemy import delete, func, select
 from database.base import session_maker
 from database.models import FreeName, utcnow
 from services import fragment_parser
-from services.username_checker import CheckerUnavailable, CheckResult, UsernameChecker, generate_nice, is_valid_username
+from services.username_checker import (
+    CheckerUnavailable,
+    CheckResult,
+    UsernameChecker,
+    generate_nice,
+    is_valid_username,
+    normalize,
+)
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +97,30 @@ class FreeNamePool:
                 if not await s.get(FreeName, name):
                     s.add(FreeName(username=name, length=len(name)))
             await s.commit()
+
+    async def add_manual_names(self, names: list[str]) -> tuple[int, int]:
+        """Добавляет вручную подготовленные ники в запас.
+
+        Возвращает число добавленных и число пропущенных строк. Перед выдачей
+        каждый ник всё равно проходит свежую проверку через UsernameChecker.
+        """
+        clean: set[str] = set()
+        skipped = 0
+        for raw in names:
+            name = normalize(raw).lower()
+            if len(name) not in (5, 6) or not is_valid_username(name):
+                skipped += 1
+                continue
+            clean.add(name)
+        if not clean:
+            return 0, skipped
+        async with session_maker() as s:
+            existing = set((await s.scalars(select(FreeName.username).where(FreeName.username.in_(clean)))).all())
+            for name in sorted(clean - existing):
+                s.add(FreeName(username=name, length=len(name)))
+            await s.commit()
+        added = len(clean - existing)
+        return added, skipped + len(existing)
 
     async def _remove(self, names: list[str]) -> None:
         if names:

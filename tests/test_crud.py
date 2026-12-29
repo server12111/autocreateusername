@@ -128,6 +128,24 @@ def test_premium_days_rejects_non_positive_value():
     run(flow())
 
 
+def test_manual_name_import_filters_and_deduplicates():
+    async def flow():
+        from services.free_pool import FreeNamePool
+        from services.mtproto_pool import MTProtoPool
+        from services.username_checker import UsernameChecker
+
+        pool = FreeNamePool(UsernameChecker(MTProtoPool("no_dir", 0, "")))
+        added, skipped = await pool.add_manual_names([
+            "@Abcde", "abcde", "abcdef", "bad__", "too_long_name", "https://t.me/Zenon",
+        ])
+        assert added == 3
+        assert skipped == 2
+        stock = await pool.stock()
+        assert stock.get(5, 0) >= 2 and stock.get(6, 0) >= 1
+
+    run(flow())
+
+
 def test_premium_daily_left_and_found_today():
     make_user(2005)
 
