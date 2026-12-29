@@ -128,6 +128,13 @@ async def _reserve_search(
         )
         if daily is None or daily[0] > 0:
             return "premium"
+        if pool_length == 6:
+            text = f"Дневной лимит 6-символьных ников исчерпан: {daily[1]} в сутки. Попробуйте завтра."
+            if isinstance(event, CallbackQuery):
+                await event.answer(text, show_alert=True)
+            else:
+                await event.answer(text)
+            return None
         # Дневной лимит Premium исчерпан — дальше тратим купленные поиски, если они есть
         await session.refresh(user)
         if user.paid_searches_left > 0:
@@ -139,14 +146,7 @@ async def _reserve_search(
             await session.refresh(user)
             if res.rowcount == 1:
                 return "paid"
-        if pool_length == 6:
-            text = f"Дневной лимит 6-символьных ников исчерпан: {daily[1]} в сутки. Попробуйте завтра."
-            if isinstance(event, CallbackQuery):
-                await event.answer(text, show_alert=True)
-            else:
-                await event.answer(text)
-        else:
-            await premium_limit_reached(event, session, user)
+        await premium_limit_reached(event, session, user)
         return None
     cooldown = await crud.get_setting_int(session, "search_cooldown_sec")
     left = cooldown_left(user, cooldown)
