@@ -107,7 +107,10 @@ class BotResolver:
     async def start(self) -> None:
         if not self.api_id or not self.api_hash:
             return
-        tokens = [self.bot_token]
+        # Основной токен используется только Bot API для работы самого бота.
+        # В проверках юзернеймов участвуют только дополнительные токены,
+        # добавленные администратором в разделе «Токены ботов».
+        tokens: list[str] = []
         try:
             async with session_maker() as session:
                 tokens.extend(row.token for row in await crud.list_bot_tokens(session))
@@ -118,6 +121,8 @@ class BotResolver:
         if self._workers:
             self.client = self._workers[0]["client"]
             log.info("MTProto: проверка через ботов включена (%d токенов)", len(self._workers))
+        else:
+            log.info("MTProto: дополнительные токены ботов не добавлены, проверка через них выключена")
 
     async def add_token(self, token: str, persist: bool = True) -> tuple[bool, str]:
         token = token.strip()
