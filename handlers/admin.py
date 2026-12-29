@@ -102,7 +102,8 @@ def _home():
     ]:
         kb.button(text=t, callback_data=d)
     kb.button(text="🏠 Главное меню бота", callback_data="menu:main")
-    kb.adjust(1, 2, 2, 2, 2, 2, 1)
+    # 13 кнопок: не оставляем последнюю кнопку в неявной строке при изменении меню.
+    kb.adjust(1, 1, 2, 2, 2, 2, 2, 1)
     return text, kb.as_markup()
 
 
@@ -144,7 +145,16 @@ async def adm_stats(call: CallbackQuery, session: AsyncSession, pool: MTProtoPoo
         f"6 букв — <b>{stock.get(6, 0)}/{name_pool.TARGET.get(6, 0)}</b>"
     )
     await call.answer()
-    await safe_edit(call, text, _kb(("🔄 Обновить", "adm:stats"), ("🩺 Проверка сервисов", "adm:health"), BACK))
+    await safe_edit(
+        call,
+        text,
+        _kb(
+            ("📥 Загрузить запас ников", "adm:pool:upload"),
+            ("🔄 Обновить", "adm:stats"),
+            ("🩺 Проверка сервисов", "adm:health"),
+            BACK,
+        ),
+    )
 
 
 @router.callback_query(F.data == "adm:pool:upload")
