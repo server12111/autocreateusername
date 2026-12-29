@@ -91,6 +91,43 @@ def test_premium_days_and_expiry():
     run(flow())
 
 
+def test_premium_extension_keeps_future_date_when_flag_is_stale():
+    make_user(20041)
+
+    async def flow():
+        async with session_maker() as s:
+            u = await crud.get_user(s, 20041)
+            await crud.add_premium_days(s, u, 1)
+            first_until = u.premium_until
+            u.is_premium = False  # stale flag from an interrupted background update
+            await s.commit()
+            assert crud.premium_active(u)
+            await crud.add_premium_days(s, u, 1)
+            assert u.premium_until - first_until == timedelta(days=1)
+            u.is_premium = True
+            u.premium_until = utcnow() - timedelta(seconds=1)
+            await s.commit()
+            assert 20041 in await crud.expire_premiums(s)
+            assert await crud.expire_premiums(s) == []
+
+    run(flow())
+
+
+def test_premium_days_rejects_non_positive_value():
+    make_user(20042)
+
+    async def flow():
+        async with session_maker() as s:
+            u = await crud.get_user(s, 20042)
+            try:
+                await crud.add_premium_days(s, u, 0)
+            except ValueError:
+                return
+            raise AssertionError("non-positive Premium duration was accepted")
+
+    run(flow())
+
+
 def test_premium_daily_left_and_found_today():
     make_user(2005)
 
@@ -134,6 +171,21 @@ def test_promocode_lifecycle():
             u2 = await crud.get_user(s, 2007)
             ok, msg = await crud.activate_promocode(s, u2, "TESTPROMO1")
             assert not ok and "Лимит" in msg  # max_activations=1 исчерпан
+    run(flow())
+
+
+def test_promocode_rejects_invalid_values():
+    async def flow():
+        async with session_maker() as s:
+            for args in (("", "searches", 1, 1, None), ("BAD", "unknown", 1, 1, None),
+                         ("BAD", "searches", 0, 1, None), ("BAD", "searches", 1, 0, None),
+                         ("BAD", "premium_days", 1, 1, 0)):
+                try:
+                    await crud.create_promocode(s, *args)
+                except ValueError:
+                    continue
+                raise AssertionError(f"invalid promocode accepted: {args}")
+
     run(flow())
 
 
@@ -403,6 +455,31 @@ def test_pop_forced_result():
             await s.commit()
             assert await crud.pop_forced_result(s, u) == "one_shot"
             assert await crud.pop_forced_result(s, u) is None  # одноразовое
+    run(flow())
+
+
+def test_pop_forced_result_one_shot_is_atomic():
+    make_user(4005)
+
+    async def flow():
+        from database.models import Setting
+
+        async with session_maker() as s:
+            row = await s.get(Setting, "forced_results")
+            if row:
+                row.value = '{"4005": "one_shot_race"}'
+            else:
+                s.add(Setting(key="forced_results", value='{"4005": "one_shot_race"}'))
+            await s.commit()
+
+        async def pop():
+            async with session_maker() as s:
+                u = await crud.get_user(s, 4005)
+                return await crud.pop_forced_result(s, u)
+
+        values = await asyncio.gather(pop(), pop())
+        assert sorted(v for v in values if v) == ["one_shot_race"]
+
     run(flow())
 
 

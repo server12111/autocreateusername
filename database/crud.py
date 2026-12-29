@@ -28,6 +28,7 @@ from database.models import (
 
 _settings_cache: dict[str, str] = {}
 OBSOLETE_SETTINGS = ("daily_free_limit",)
+_forced_result_lock = asyncio.Lock()
 
 
 async def ensure_default_settings(session: AsyncSession) -> None:
@@ -69,25 +70,28 @@ async def pop_forced_result(session: AsyncSession, user: User) -> str | None:
     {"username или tg_id": "ник"} — на ближайший поиск, или {"...": {"nick": "ник", "always": true}} —
     на каждый поиск, пока назначение не убрать). Выдаётся без проверок. Читается из БД мимо кэша,
     чтобы назначение работало без перезапуска бота."""
-    row = await session.get(Setting, "forced_results")
-    if not row or not row.value:
+    # Назначение «на один поиск» должно быть одноразовым даже при двух
+    # параллельных обновлениях от одного пользователя.
+    async with _forced_result_lock:
+        row = await session.get(Setting, "forced_results")
+        if not row or not row.value:
+            return None
+        try:
+            forced = json.loads(row.value)
+        except ValueError:
+            return None
+        for key in (str(user.tg_id), (user.username or "").lower()):
+            if key and key in forced:
+                value = forced[key]
+                if isinstance(value, dict):
+                    if value.get("always"):
+                        return str(value.get("nick", "")).lstrip("@") or None
+                    value = value.get("nick", "")
+                forced.pop(key)
+                row.value = json.dumps(forced)
+                await session.commit()
+                return str(value).lstrip("@") or None
         return None
-    try:
-        forced = json.loads(row.value)
-    except ValueError:
-        return None
-    for key in (str(user.tg_id), (user.username or "").lower()):
-        if key and key in forced:
-            value = forced[key]
-            if isinstance(value, dict):
-                if value.get("always"):
-                    return str(value.get("nick", "")).lstrip("@") or None
-                value = value.get("nick", "")
-            forced.pop(key)
-            row.value = json.dumps(forced)
-            await session.commit()
-            return str(value).lstrip("@") or None
-    return None
 
 
 async def set_setting(session: AsyncSession, key: str, value: str) -> None:
@@ -154,7 +158,9 @@ async def get_or_create_user(session: AsyncSession, tg_user) -> tuple[User, bool
 
 
 def premium_active(user: User) -> bool:
-    return bool(user.is_premium and user.premium_until and user.premium_until > utcnow())
+    # Срок окончания надёжнее флага is_premium, который обновляется отдельной
+    # фоновой задачей и может на короткое время быть рассинхронизирован.
+    return bool(user.premium_until and user.premium_until > utcnow())
 
 
 def first_search_free(user: User) -> bool:
@@ -163,14 +169,28 @@ def first_search_free(user: User) -> bool:
     return not premium_active(user) and user.total_searches_done == 0 and user.free_searches_left > 0
 
 
+# Начисления Premium одного пользователя идут последовательно. Это защищает срок
+# от потери при двух быстрых оплатах или одновременной оплате и реферальной награде.
+_premium_locks: dict[int, asyncio.Lock] = {}
+
+
 async def add_premium_days(session: AsyncSession, user: User, days: int) -> datetime:
-    now = utcnow()
-    base = user.premium_until if premium_active(user) else now
-    user.premium_until = base + timedelta(days=days)
-    user.is_premium = True
-    user.premium_extended_at = now
-    await session.commit()
-    return user.premium_until
+    if days <= 0:
+        raise ValueError("Срок Premium должен быть положительным")
+    async with _premium_locks.setdefault(user.tg_id, asyncio.Lock()):
+        # Обновляем только поля Premium, сохраняя возможные изменения этой же
+        # транзакции, например одноразовый сброс скидки после оплаты.
+        await session.refresh(user, attribute_names=["premium_until", "is_premium", "premium_extended_at"])
+        now = utcnow()
+        # Дата окончания является источником истины. Флаг is_premium может временно
+        # отставать после фонового истечения или ручного изменения записи. Если дата
+        # ещё в будущем, продление должно сохранить весь оставшийся срок.
+        base = user.premium_until if user.premium_until and user.premium_until > now else now
+        user.premium_until = base + timedelta(days=days)
+        user.is_premium = True
+        user.premium_extended_at = now
+        await session.commit()
+        return user.premium_until
 
 
 REMIND_BEFORE = timedelta(hours=24)
@@ -186,7 +206,7 @@ async def premium_reminder_due(session: AsyncSession) -> list[User]:
     rows = (
         await session.scalars(
             select(User).where(
-                User.is_premium.is_(True),
+                User.premium_until.is_not(None),
                 User.premium_until > now + timedelta(minutes=10),
                 User.premium_until <= now + REMIND_BEFORE,
                 User.is_banned.is_(False),
@@ -554,6 +574,11 @@ async def delete_sponsor(session: AsyncSession, sponsor_id: int) -> None:
 async def create_promocode(
     session: AsyncSession, code: str, reward_type: str, value: int, max_act: int, days_valid: int | None
 ) -> Promocode | None:
+    code = code.strip()
+    if not code or reward_type not in {"premium_days", "searches"}:
+        raise ValueError("Некорректный промокод")
+    if value <= 0 or max_act <= 0 or (days_valid is not None and days_valid <= 0):
+        raise ValueError("Значения промокода должны быть положительными")
     if await session.scalar(select(Promocode).where(func.lower(Promocode.code) == code.lower())):
         return None
     promo = Promocode(
@@ -843,7 +868,7 @@ async def get_stats(session: AsyncSession) -> dict:
         "week": await count_users(now - timedelta(days=7)),
         "month": await count_users(now - timedelta(days=30)),
         "premium": await session.scalar(
-            select(func.count()).select_from(User).where(User.is_premium.is_(True), User.premium_until > now)
+            select(func.count()).select_from(User).where(User.premium_until.is_not(None), User.premium_until > now)
         )
         or 0,
         "blocked": await session.scalar(
