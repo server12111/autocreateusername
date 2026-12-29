@@ -125,18 +125,6 @@ class BotResolver:
             except Exception:
                 pass
 
-    async def keepalive(self) -> None:
-        """Делает лёгкий запрос каждым аккаунтом, чтобы он появлялся в сети раз в сутки."""
-        for worker in list(self.workers):
-            if not worker.ready:
-                continue
-            async with worker.lock:
-                try:
-                    await worker.client.get_me()
-                    log.info("MTProto: keepalive аккаунта %s выполнен", worker.name)
-                except Exception as error:
-                    log.warning("MTProto: keepalive аккаунта %s не удался: %s", worker.name, error)
-
     async def resolve(self, username: str) -> str:
         """occupied | free | reserved | unavailable"""
         if not self.client:
@@ -365,6 +353,18 @@ class MTProtoPool:
                 await w.client.disconnect()
             except Exception:
                 pass
+
+    async def keepalive(self) -> None:
+        """Делает лёгкий запрос каждым аккаунтом, чтобы он появлялся в сети раз в сутки."""
+        for worker in list(self.workers):
+            if not worker.ready:
+                continue
+            async with worker.lock:
+                try:
+                    await worker.client.get_me()
+                    log.info("MTProto: keepalive аккаунта %s выполнен", worker.name)
+                except Exception as error:
+                    log.warning("MTProto: keepalive аккаунта %s не удался: %s", worker.name, error)
 
     def _pick(self, background: bool) -> tuple[_Worker, float] | None:
         """Аккаунт, который раньше всех сможет сделать запрос, и забронированное на нём время.
