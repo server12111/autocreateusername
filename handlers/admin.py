@@ -187,7 +187,10 @@ async def adm_pool_upload(call: CallbackQuery, state: FSMContext) -> None:
 async def adm_pool_upload_file(message: Message, bot: Bot, state: FSMContext, name_pool: FreeNamePool) -> None:
     document: Document = message.document
     if document.file_size and document.file_size > 5 * 1024 * 1024:
-        await message.answer("⚠️ Файл слишком большой. Максимум — 5 МБ")
+        await message.answer(
+            "⚠️ Файл слишком большой. Максимум — 5 МБ",
+            reply_markup=_kb(("📥 Загрузить другой файл", "adm:pool:upload"), BACK),
+        )
         return
     target = io.BytesIO()
     try:
@@ -203,18 +206,24 @@ async def adm_pool_upload_file(message: Message, bot: Bot, state: FSMContext, na
     except (ValueError, OSError):
         text = None
     if text is None:
-        await message.answer("⚠️ Не удалось прочитать файл. Сохраните его как обычный текст в UTF-8")
+        await message.answer(
+            "⚠️ Не удалось прочитать файл. Сохраните его как обычный текст в UTF-8",
+            reply_markup=_kb(("📥 Загрузить другой файл", "adm:pool:upload"), BACK),
+        )
         return
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        await message.answer("⚠️ Файл пустой")
+        await message.answer(
+            "⚠️ Файл пустой",
+            reply_markup=_kb(("📥 Загрузить другой файл", "adm:pool:upload"), BACK),
+        )
         return
     added, skipped = await name_pool.add_manual_names(lines)
     await state.clear()
     await message.answer(
         f"✅ В запас добавлено: <b>{added}</b>\n"
         f"Пропущено или уже было: <b>{skipped}</b>",
-        reply_markup=_kb(BACK),
+        reply_markup=_kb(("📥 Добавить ещё", "adm:pool:upload"), BACK, width=2),
     )
 
 
