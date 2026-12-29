@@ -113,7 +113,7 @@ class BotResolver:
         tokens: list[str] = []
         try:
             async with session_maker() as session:
-                tokens.extend(row.token for row in await crud.list_bot_tokens(session))
+                tokens.extend(row.token for row in await crud.list_bot_tokens(session) if row.token != self.bot_token)
         except Exception as error:
             log.warning("MTProto: не удалось загрузить токены ботов: %s", error)
         for token in dict.fromkeys(t for t in tokens if t):
@@ -126,6 +126,8 @@ class BotResolver:
 
     async def add_token(self, token: str, persist: bool = True) -> tuple[bool, str]:
         token = token.strip()
+        if token == self.bot_token:
+            return False, "основной токен уже используется самим ботом"
         if not token or any(item["token"] == token for item in self._workers):
             return False, "такой токен уже подключён"
         if not self.api_id or not self.api_hash:
