@@ -13,8 +13,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
-from telethon.sessions import StringSession
-from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.errors import (
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
@@ -22,6 +20,8 @@ from telethon.errors import (
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
 )
+from telethon.sessions import StringSession
+from telethon.tl.functions.auth import ResendCodeRequest
 
 from config import settings
 from handlers.sections import safe_edit
@@ -176,8 +176,12 @@ async def bot_tokens_input(message: Message, checker: UsernameChecker, state: FS
     for token in tokens[:20]:
         ok, info = await resolver.add_token(token)
         (good if ok else bad).append((token, info))
+    if good:
+        checker.clear_cache()
     await state.clear()
     lines = [f"✅ Добавлено: <b>{len(good)}</b>", f"❌ Не добавлено: <b>{len(bad)}</b>"]
+    if len(tokens) > 20:
+        lines.append(f"⚠️ Обработаны первые 20 токенов из {len(tokens)}")
     if bad:
         lines.append("\n".join(f"• <code>{html.escape(t[:8])}…</code>: {html.escape(i[:120])}" for t, i in bad[:5]))
     await message.answer("\n".join(lines), reply_markup=_bot_tokens_screen(checker)[1])
@@ -190,6 +194,7 @@ async def bot_token_delete(call: CallbackQuery, checker: UsernameChecker) -> Non
     if not resolver or not await resolver.remove_token_by_key(key):
         await call.answer("Токен уже удалён", show_alert=True)
     else:
+        checker.clear_cache()
         await call.answer("Токен удалён")
     await safe_edit(call, *_bot_tokens_screen(checker))
 

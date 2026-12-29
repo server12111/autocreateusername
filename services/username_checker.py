@@ -195,6 +195,10 @@ class UsernameChecker:
         self.sem = asyncio.Semaphore(concurrency)
         self._cache: dict[str, tuple[CheckResult, float]] = {}  # ник -> (результат, годен до monotonic)
 
+    def clear_cache(self) -> None:
+        """Сбрасывает результаты после изменения каналов проверки."""
+        self._cache.clear()
+
     async def _tme_exists(self, username: str) -> bool | None:
         """Публичная страница t.me: есть заголовок -> ник занят. None — не удалось проверить."""
         try:

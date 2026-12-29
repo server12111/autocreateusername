@@ -138,8 +138,15 @@ class BotResolver:
                 pass
             return False, f"{type(error).__name__}: {error}"
         if persist:
-            async with session_maker() as session:
-                await crud.save_bot_token(session, token)
+            try:
+                async with session_maker() as session:
+                    await crud.save_bot_token(session, token)
+            except Exception as error:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                return False, f"не удалось сохранить токен: {type(error).__name__}: {error}"
         self._workers.append({
             "token": token,
             "client": client,

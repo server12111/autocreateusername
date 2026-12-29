@@ -39,7 +39,7 @@ router = Router(name="admin_db")
 router.message.filter(F.from_user.id.in_(settings.admin_ids))
 router.callback_query.filter(F.from_user.id.in_(settings.admin_ids))
 
-REQUIRED_TABLES = {"users", "settings", "payments", "mtproto_accounts", "bot_tokens", "searches_history"}
+REQUIRED_TABLES = {"users", "settings", "payments", "mtproto_accounts", "searches_history"}
 MAX_UPLOAD = 20 * 1024 * 1024  # больше Bot API скачать не даёт
 MAX_UNPACKED = 1024 * 1024 * 1024  # защита от «gzip-бомбы»
 KEEP_BACKUPS = 5
