@@ -186,19 +186,24 @@ async def adm_pool_upload(call: CallbackQuery, state: FSMContext) -> None:
 @router.message(AdminStates.pool_upload, F.document)
 async def adm_pool_upload_file(message: Message, bot: Bot, state: FSMContext, name_pool: FreeNamePool) -> None:
     document: Document = message.document
-    filename = (document.file_name or "").lower()
-    if not filename.endswith(".txt"):
-        await message.answer("⚠️ Нужен файл с расширением .txt")
-        return
     if document.file_size and document.file_size > 5 * 1024 * 1024:
         await message.answer("⚠️ Файл слишком большой. Максимум — 5 МБ")
         return
     target = io.BytesIO()
     try:
         await bot.download(document, destination=target)
-        text = target.getvalue().decode("utf-8-sig")
-    except (UnicodeDecodeError, ValueError, OSError):
-        await message.answer("⚠️ Не удалось прочитать файл. Сохраните его в UTF-8")
+        raw = target.getvalue()
+        # Telegram sometimes strips the .txt suffix or desktop editors save UTF-16/CP1251.
+        # Decode the content instead of rejecting a valid text document by its filename.
+        text = next(
+            (raw.decode(encoding) for encoding in ("utf-8-sig", "utf-16", "cp1251")
+             if _can_decode(raw, encoding)),
+            None,
+        )
+    except (ValueError, OSError):
+        text = None
+    if text is None:
+        await message.answer("⚠️ Не удалось прочитать файл. Сохраните его как обычный текст в UTF-8")
         return
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
@@ -211,6 +216,15 @@ async def adm_pool_upload_file(message: Message, bot: Bot, state: FSMContext, na
         f"Пропущено или уже было: <b>{skipped}</b>",
         reply_markup=_kb(BACK),
     )
+
+
+def _can_decode(raw: bytes, encoding: str) -> bool:
+    """Return whether a candidate text encoding can decode the complete upload."""
+    try:
+        raw.decode(encoding)
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _resolver_reason(checker: UsernameChecker) -> str:
