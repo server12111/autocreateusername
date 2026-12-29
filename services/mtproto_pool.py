@@ -99,6 +99,7 @@ class BotResolver:
 
     MIN_INTERVAL = 1.0  # пауза между запросами бота: у ботов лимит на resolveUsername особенно жёсткий
     MAX_WAIT = 20  # короткий FloodWait пережидаем, длинный — отдаём «unavailable»
+    CONNECT_TIMEOUT = 15  # один неисправный дополнительный токен не должен блокировать запуск бота
 
     @property
     def enabled(self) -> bool:
@@ -136,8 +137,14 @@ class BotResolver:
             StringSession(), self.api_id, self.api_hash, flood_sleep_threshold=0, receive_updates=False
         )
         try:
-            await client.start(bot_token=token)
+            await asyncio.wait_for(client.start(bot_token=token), timeout=self.CONNECT_TIMEOUT)
             me = await client.get_me()
+        except asyncio.TimeoutError:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return False, f"подключение не ответило за {self.CONNECT_TIMEOUT} сек"
         except Exception as error:
             try:
                 await client.disconnect()
