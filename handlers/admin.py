@@ -88,7 +88,7 @@ def _home():
     kb = InlineKeyboardBuilder()
     for t, d in [
         ("📊 Статистика", "adm:stats"),
-        ("📥 Загрузить запас ников", "adm:pool:upload"),
+        ("📥 Запас ников", "adm:pool:upload"),
         ("📢 Спонсоры (ОП)", "adm:sp"),
         ("🌱 Tgrass", "adm:tg"),
         ("🧩 BotoHub", "adm:bh"),
@@ -111,6 +111,18 @@ def _home():
 async def cmd_admin(message: Message, state: FSMContext) -> None:
     await state.clear()
     await send_screen(message, _home())
+
+
+@router.message(Command("pool"))
+async def cmd_pool_upload(message: Message, state: FSMContext) -> None:
+    await state.set_state(AdminStates.pool_upload)
+    await message.answer(
+        "📥 <b>ЗАГРУЗКА ЗАПАСА НИКОВ</b>\n\n"
+        "Отправьте <code>.txt</code> файл, по одному нику в строке. Можно с символом @.\n"
+        "Принимаются валидные Telegram-ники длиной 5 или 6 символов.\n"
+        "Перед выдачей каждый ник будет перепроверен.",
+        reply_markup=_kb(("❌ Отмена", "adm:home")),
+    )
 
 
 @router.callback_query(F.data == "adm:home")
@@ -149,7 +161,7 @@ async def adm_stats(call: CallbackQuery, session: AsyncSession, pool: MTProtoPoo
         call,
         text,
         _kb(
-            ("📥 Загрузить запас ников", "adm:pool:upload"),
+            ("📥 Запас ников", "adm:pool:upload"),
             ("🔄 Обновить", "adm:stats"),
             ("🩺 Проверка сервисов", "adm:health"),
             BACK,
