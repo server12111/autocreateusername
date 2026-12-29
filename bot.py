@@ -137,24 +137,25 @@ _INACTIVE_TEXTS = {
 }
 
 
-async def inactive_reengagement(bot: Bot, session) -> None:
+async def inactive_reengagement(bot: Bot) -> None:
     """Возвращает пользователей после 3, 7 и 30 дней без входа."""
-    pct = min(await crud.get_setting_int(session, "renew_discount_pct"), 90)
-    for user, threshold, stage in await crud.inactive_reengagement_due(session):
-        try:
-            await bot.send_message(
-                user.tg_id,
-                _INACTIVE_TEXTS[threshold],
-                reply_markup=inline.premium_plans_kb(
-                    {key: max(1, round(price * (100 - pct) / 100)) for key, (_, price) in PREMIUM_PLANS.items()}
-                    if pct else None,
-                    pct,
-                ),
-            )
-        except Exception as error:
-            log.info("Напоминание о возвращении не доставлено %s: %r", user.tg_id, error)
-            continue
-        await crud.mark_inactive_reengagement(session, user, stage, pct)
+    async with session_maker() as session:
+        pct = min(await crud.get_setting_int(session, "renew_discount_pct"), 90)
+        for user, threshold, stage in await crud.inactive_reengagement_due(session):
+            try:
+                await bot.send_message(
+                    user.tg_id,
+                    _INACTIVE_TEXTS[threshold],
+                    reply_markup=inline.premium_plans_kb(
+                        {key: max(1, round(price * (100 - pct) / 100)) for key, (_, price) in PREMIUM_PLANS.items()}
+                        if pct else None,
+                        pct,
+                    ),
+                )
+            except Exception as error:
+                log.info("Напоминание о возвращении не доставлено %s: %r", user.tg_id, error)
+                continue
+            await crud.mark_inactive_reengagement(session, user, stage, pct)
 
 
 async def init_with_recovery() -> bool:
