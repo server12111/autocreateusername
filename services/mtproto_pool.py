@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -85,10 +86,10 @@ class BotResolver:
         self.api_id = api_id
         self.api_hash = api_hash
         self.bot_token = bot_token
-        self.client: TelegramClient | None = None
+        self.client: TelegramClient | None = None  # обратная совместимость с диагностикой
+        self._workers: list[dict] = []
+        self._next_worker = 0
         self.busy_until = 0.0
-        self.lock = asyncio.Lock()
-        self.last_call = 0.0
         self.last_error = ""  # для диагностики в админке
 
     @property
@@ -101,57 +102,123 @@ class BotResolver:
 
     @property
     def enabled(self) -> bool:
-        return self.client is not None
+        return bool(self._workers)
 
     async def start(self) -> None:
         if not self.api_id or not self.api_hash:
             return
+        tokens = [self.bot_token]
         try:
-            os.makedirs(os.path.dirname(self.session_path) or ".", exist_ok=True)
-            # receive_updates=False — апдейты получает только aiogram, клиент нужен лишь для запросов
-            client = TelegramClient(
-                self.session_path, self.api_id, self.api_hash, flood_sleep_threshold=0, receive_updates=False
-            )
-            await client.start(bot_token=self.bot_token)
-            self.client = client
-            log.info("MTProto: проверка через бота включена")
-        except Exception as e:
-            log.warning("MTProto: не удалось запустить клиент бота: %s", e)
+            async with session_maker() as session:
+                tokens.extend(row.token for row in await crud.list_bot_tokens(session))
+        except Exception as error:
+            log.warning("MTProto: не удалось загрузить токены ботов: %s", error)
+        for token in dict.fromkeys(t for t in tokens if t):
+            await self.add_token(token, persist=False)
+        if self._workers:
+            self.client = self._workers[0]["client"]
+            log.info("MTProto: проверка через ботов включена (%d токенов)", len(self._workers))
+
+    async def add_token(self, token: str, persist: bool = True) -> tuple[bool, str]:
+        token = token.strip()
+        if not token or any(item["token"] == token for item in self._workers):
+            return False, "такой токен уже подключён"
+        if not self.api_id or not self.api_hash:
+            return False, "не заданы API_ID/API_HASH"
+        client = TelegramClient(
+            StringSession(), self.api_id, self.api_hash, flood_sleep_threshold=0, receive_updates=False
+        )
+        try:
+            await client.start(bot_token=token)
+            me = await client.get_me()
+        except Exception as error:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return False, f"{type(error).__name__}: {error}"
+        if persist:
+            async with session_maker() as session:
+                await crud.save_bot_token(session, token)
+        self._workers.append({
+            "token": token,
+            "client": client,
+            "lock": asyncio.Lock(),
+            "last_call": 0.0,
+            "busy_until": 0.0,
+        })
+        return True, getattr(me, "username", None) or getattr(me, "first_name", None) or "бот"
+
+    async def remove_token(self, token: str) -> bool:
+        item = next((row for row in self._workers if row["token"] == token), None)
+        if item:
+            async with item["lock"]:
+                if item in self._workers:
+                    self._workers.remove(item)
+                try:
+                    await item["client"].disconnect()
+                except Exception:
+                    pass
+        async with session_maker() as session:
+            deleted = await crud.delete_bot_token(session, token)
+        self.client = self._workers[0]["client"] if self._workers else None
+        return bool(item or deleted)
+
+    def token_info(self) -> list[tuple[str, bool, int]]:
+        now = time.time()
+        return [
+            (row["token"], now >= row["busy_until"], max(0, int(row["busy_until"] - now)))
+            for row in self._workers
+        ]
+
+    @staticmethod
+    def token_key(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+    async def remove_token_by_key(self, key: str) -> bool:
+        token = next((row["token"] for row in self._workers if self.token_key(row["token"]) == key), None)
+        return await self.remove_token(token) if token else False
 
     async def close(self) -> None:
-        if self.client:
+        for item in self._workers:
             try:
-                await self.client.disconnect()
+                await item["client"].disconnect()
             except Exception:
                 pass
 
     async def resolve(self, username: str) -> str:
         """occupied | free | reserved | unavailable"""
-        if not self.client:
+        workers = list(self._workers)
+        if not workers:
             return "unavailable"
-        async with self.lock:
-            for _ in range(3):
-                wait = self.busy_until - time.time()
+        for offset in range(len(workers)):
+            index = (self._next_worker + offset) % len(workers)
+            item = workers[index]
+            async with item["lock"]:
+                if item not in self._workers:
+                    continue
+                wait = item["busy_until"] - time.time()
                 if wait > self.MAX_WAIT:
-                    return "unavailable"
-                pause = max(wait, self.last_call + self.MIN_INTERVAL - time.time())
+                    continue
+                pause = max(wait, item["last_call"] + self.MIN_INTERVAL - time.time())
                 if pause > 0:
                     await asyncio.sleep(pause)
-                self.last_call = time.time()
+                item["last_call"] = time.time()
+                self._next_worker = (index + 1) % len(workers)
                 try:
-                    await self.client(ResolveUsernameRequest(username=username))
+                    await item["client"](ResolveUsernameRequest(username=username))
                     return "occupied"
                 except UsernameNotOccupiedError:
                     return "free"
                 except UsernameInvalidError:
                     return "reserved"
                 except FloodWaitError as e:
-                    self.busy_until = time.time() + e.seconds + 1
+                    item["busy_until"] = time.time() + e.seconds + 1
+                    self.busy_until = max((row["busy_until"] for row in self._workers), default=0.0)
                     log.info("MTProto-бот во FloodWait на %d сек", e.seconds)
                 except Exception as e:
                     self.last_error = f"{type(e).__name__}: {e}"[:200]
                     log.debug("MTProto-бот: ошибка resolve %s: %s", username, e)
-                    return "unavailable"
         return "unavailable"
 
 

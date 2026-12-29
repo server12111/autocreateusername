@@ -153,8 +153,8 @@ async def adm_stats(call: CallbackQuery, session: AsyncSession, pool: MTProtoPoo
         f"💵 Заработано в долларах: <b>${s['usd_cents'] / 100:.2f}</b>\n"
         f"🧾 Всего платежей: <b>{s['payments']}</b>\n\n"
         f"🤖 MTProto-пул: <b>{pool.alive}/{pool.size}</b> аккаунтов доступно\n"
-        f"📦 Запас готовых ников: 5 букв — <b>{stock.get(5, 0)}/{name_pool.TARGET.get(5, 0)}</b>, "
-        f"6 букв — <b>{stock.get(6, 0)}/{name_pool.TARGET.get(6, 0)}</b>"
+        f"📦 Ручной запас ников: 5 букв — <b>{stock.get(5, 0)}</b>, "
+        f"6 букв — <b>{stock.get(6, 0)}</b>"
     )
     await call.answer()
     await safe_edit(
@@ -268,7 +268,7 @@ async def adm_health(call: CallbackQuery, checker: UsernameChecker, pool: MTProt
         f"{_resolver_reason(checker) if res != 'occupied' else ''}"
         f"{social_lines}"
         f"🤖 Аккаунтов в пуле: {pool.alive}/{pool.size}\n"
-        f"📦 Запас готовых ников: 5 букв — {stock.get(5, 0)}, 6 букв — {stock.get(6, 0)}\n\n"
+        f"📦 Ручной запас ников: 5 букв — {stock.get(5, 0)}, 6 букв — {stock.get(6, 0)}\n\n"
         "<i>Норма: все 🟢 и до 1–2 сек. Если сервис 🔴 или по 5+ сек — сервер его не видит "
         "(часто так на серверах в РФ: X и YouTube там блокируются), тогда нужен прокси "
         "(HTTP_PROXY в .env) или сервер в другой стране</i>"

@@ -26,6 +26,7 @@ from telethon.errors import (
 from config import settings
 from handlers.sections import safe_edit
 from services.mtproto_pool import MTProtoPool
+from services.username_checker import UsernameChecker
 
 router = Router(name="admin_accounts")
 router.message.filter(F.from_user.id.in_(settings.admin_ids))
@@ -37,6 +38,7 @@ class AccStates(StatesGroup):
     code = State()
     password = State()
     upload = State()
+    bot_tokens = State()
 
 
 # admin_id -> {"client": TelegramClient, "phone": str, "hash": str, "file": str}
@@ -93,8 +95,31 @@ def _accounts_screen(pool: MTProtoPool):
         text += "\n\n⚠️ В .env не заданы API_ID / API_HASH — добавление аккаунтов недоступно"
     kb.button(text="📱 Войти по номеру", callback_data="adm:acc:phone")
     kb.button(text="📎 Загрузить .session", callback_data="adm:acc:upload")
+    kb.button(text="🤖 Токены ботов", callback_data="adm:bot_tokens")
     kb.button(text="🔄 Обновить", callback_data="adm:acc")
     kb.button(text="🔙 В админку", callback_data="adm:home")
+    kb.adjust(1)
+    return text, kb.as_markup()
+
+
+def _bot_tokens_screen(checker: UsernameChecker):
+    resolver = checker.resolver
+    text = "🤖 <b>ТОКЕНЫ БОТОВ ДЛЯ ПРОВЕРКИ</b>\n\n"
+    kb = InlineKeyboardBuilder()
+    if not resolver or not resolver.enabled:
+        text += "Нет подключённых токенов. Проверьте API_ID/API_HASH и добавьте токен.\n"
+    else:
+        for token, ready, flood_left in resolver.token_info():
+            masked = token[:6] + "…" + token[-4:]
+            status = "🟢 готов" if ready else f"⏳ FloodWait {flood_left} сек"
+            primary = token == resolver.bot_token
+            text += f"• <code>{masked}</code> — {status}{' (основной)' if primary else ''}\n"
+            # Полный токен остаётся только в callback на стороне сервера, в Telegram не показывается.
+            if not primary:
+                kb.button(text=f"🗑 {masked}", callback_data=f"adm:bot_token:del:{resolver.token_key(token)}")
+    text += "\nТокены проверяются раньше аккаунтов пула. Можно отправить несколько токенов одним сообщением, по одному в строке."
+    kb.button(text="➕ Добавить токены", callback_data="adm:bot_token:add")
+    kb.button(text="🔙 К аккаунтам", callback_data="adm:acc")
     kb.adjust(1)
     return text, kb.as_markup()
 
@@ -114,6 +139,59 @@ async def acc_menu(call: CallbackQuery, pool: MTProtoPool, state: FSMContext) ->
     await state.clear()
     await call.answer()
     await safe_edit(call, *_accounts_screen(pool))
+
+
+@router.callback_query(F.data == "adm:bot_tokens")
+async def bot_tokens_menu(call: CallbackQuery, checker: UsernameChecker, state: FSMContext) -> None:
+    await state.clear()
+    await call.answer()
+    await safe_edit(call, *_bot_tokens_screen(checker))
+
+
+@router.callback_query(F.data == "adm:bot_token:add")
+async def bot_tokens_add(call: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AccStates.bot_tokens)
+    await call.answer()
+    await safe_edit(
+        call,
+        "➕ <b>Добавление токенов ботов</b>\n\n"
+        "Отправьте один или несколько токенов. Каждый токен — с новой строки или через пробел.\n"
+        "Токены проверю подключением к Telegram и сохраню только рабочие.",
+        _cancel_kb(),
+    )
+
+
+@router.message(AccStates.bot_tokens, F.text)
+async def bot_tokens_input(message: Message, checker: UsernameChecker, state: FSMContext) -> None:
+    resolver = checker.resolver
+    if not resolver:
+        await state.clear()
+        await message.answer("❌ Проверка через токены отключена: задайте API_ID и API_HASH")
+        return
+    tokens = list(dict.fromkeys(t.strip() for t in re.split(r"[\s,;]+", message.text) if t.strip()))
+    if not tokens:
+        await message.answer("Отправьте токены ботов")
+        return
+    good, bad = [], []
+    for token in tokens[:20]:
+        ok, info = await resolver.add_token(token)
+        (good if ok else bad).append((token, info))
+    await state.clear()
+    lines = [f"✅ Добавлено: <b>{len(good)}</b>", f"❌ Не добавлено: <b>{len(bad)}</b>"]
+    if bad:
+        lines.append("\n".join(f"• <code>{html.escape(t[:8])}…</code>: {html.escape(i[:120])}" for t, i in bad[:5]))
+    await message.answer("\n".join(lines), reply_markup=_bot_tokens_screen(checker)[1])
+
+
+@router.callback_query(F.data.startswith("adm:bot_token:del:"))
+async def bot_token_delete(call: CallbackQuery, checker: UsernameChecker) -> None:
+    key = call.data.split(":", 3)[3]
+    resolver = checker.resolver
+    if not resolver or not await resolver.remove_token_by_key(key):
+        await call.answer("Токен уже удалён", show_alert=True)
+    else:
+        await call.answer("Токен удалён")
+    await safe_edit(call, *_bot_tokens_screen(checker))
 
 
 @router.callback_query(F.data == "adm:acc:cancel")

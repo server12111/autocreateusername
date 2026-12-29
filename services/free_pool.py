@@ -1,16 +1,4 @@
-"""Запас заранее найденных свободных ников: пользователь получает ник почти мгновенно.
-
-Пока ботом никто не ищет, фоновый воркер ищет свободные 5- и 6-буквенные ники и складывает
-их в таблицу free_names, а перед выдачей перепроверяет выбранный ник.
-Если в пуле есть аккаунт, отданный только пользователям (MTProtoPool._reserved), воркер работает
-постоянно — пользователям хватает этого аккаунта. Иначе на время поиска пользователя воркер
-встаёт на паузу, чтобы не отнимать лимиты проверок. При выдаче ник ещё раз проверяется — и только
-потом отдаётся.
-
-Размер запаса — настройки pool_target_5 / pool_target_6 в админке (по умолчанию 500 + 500 строк,
-для БД это мелочь). Выданные и занятые ники сразу удаляются. Фон тратит только свою долю лимита
-аккаунтов (MTProtoPool.BACKGROUND_SHARE), поэтому большой запас набирается постепенно.
-"""
+"""Ручной запас ников, который перепроверяется только непосредственно перед выдачей."""
 
 import asyncio
 import logging
@@ -21,12 +9,9 @@ from sqlalchemy import delete, func, select
 
 from database.base import session_maker
 from database.models import FreeName, utcnow
-from services import fragment_parser
 from services.username_checker import (
-    CheckerUnavailable,
     CheckResult,
     UsernameChecker,
-    generate_nice,
     is_valid_username,
     normalize,
 )
@@ -70,7 +55,8 @@ class FreeNamePool:
         self.TARGET = {5: 500, 6: 500}
 
     def start(self) -> None:
-        self._task = asyncio.create_task(self._run())
+        # Автоматический подбор отключён. Запас пополняется только через админскую загрузку .txt.
+        self._task = None
 
     async def stop(self) -> None:
         if self._task:
@@ -179,60 +165,3 @@ class FreeNamePool:
             if tries >= 3:
                 break
         return None
-
-    # ───────────────────────── фоновый воркер ─────────────────────────
-
-    async def _run(self) -> None:
-        await asyncio.sleep(5)  # даём боту спокойно стартовать
-        while True:
-            try:
-                pool = self.checker.pool
-                if not pool._reserved() and not activity.idle(self.QUIET_SEC):
-                    await asyncio.sleep(2)
-                    continue
-                if time.monotonic() < fragment_parser._limited_until:
-                    # Fragment ограничил частоту: без него аккаунтам пришлось бы проверять втрое больше ников
-                    await asyncio.sleep(fragment_parser._limited_until - time.monotonic() + 1)
-                    continue
-                if pool.size and not pool.has_capacity(background=True):
-                    # Фоновая доля лимита аккаунтов на этот час исчерпана или все во FloodWait — ждём
-                    await asyncio.sleep(30)
-                    continue
-                # Проверка запаса выполняется только перед выдачей пользователю в take().
-                # Фон занимается лишь пополнением пустых позиций.
-                if await self._refill_step():
-                    await asyncio.sleep(self.PAUSE)
-                else:
-                    await asyncio.sleep(10)  # запас полный и свежий
-            except asyncio.CancelledError:
-                raise
-            except CheckerUnavailable:
-                await asyncio.sleep(60)
-            except Exception:
-                log.exception("Запас ников: ошибка фоновой работы")
-                await asyncio.sleep(30)
-
-    async def _refill_step(self) -> bool:
-        """Одна порция поиска для длины, где запас меньше всего. False — запас полный."""
-        stock = await self.stock()
-        need = [n for n, target in self.TARGET.items() if stock.get(n, 0) < target]
-        if not need:
-            return False
-        length = min(need, key=lambda n: stock.get(n, 0) / self.TARGET[n])
-        async with session_maker() as s:
-            have = set((await s.scalars(select(FreeName.username))).all())
-        names = set()
-        for _ in range(self.BATCH * 50):
-            if len(names) >= self.BATCH:
-                break
-            n = generate_nice(length)
-            if is_valid_username(n) and n not in have:
-                names.add(n)
-        results = await asyncio.gather(*(self.checker.check(n, background=True) for n in names))
-        free = [r.username for r in results if r.is_free]
-        if free:
-            await self._store(free[: self.TARGET[length] - stock.get(length, 0)])
-            log.info("Запас ников: +%s (%d букв)", ", ".join(free), length)
-        if results and all(r.status == "unknown" for r in results):
-            raise CheckerUnavailable()
-        return True

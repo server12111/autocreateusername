@@ -262,9 +262,20 @@ class UsernameChecker:
                 }[frag["status"]]
                 return CheckResult(username, status, False, False, frag["price"])
 
-            # 3) Аккаунты пула (account.checkUsername) — с их темпом и часовым лимитом
-            if self.pool.has_capacity(background):
-                mt = await self.pool.check_username(username, background)
+            # 3) Сначала проверяем через токены ботов. Они не расходуют пользовательские аккаунты.
+            resolved = await self.resolver.resolve(username) if self.resolver else "unavailable"
+            if resolved == "occupied":
+                return CheckResult(username, "taken", False, True, source="bot")
+            if resolved == "reserved":
+                return CheckResult(username, "reserved", False, True, source="bot")
+
+            # Если токен бота подтвердил свободное имя, этого достаточно для выдачи.
+            if resolved == "free" and frag["status"] != "error":
+                return CheckResult(username, "free", True, True, source="bot")
+
+            # 4) Если токены ботов временно недоступны, используем аккаунты пула.
+            if self.pool.has_capacity(False):
+                mt = await self.pool.check_username(username, False)
                 st = mt["status"]
                 if st == "free":
                     return CheckResult(username, "free", True, True)
@@ -274,21 +285,8 @@ class UsernameChecker:
                     return CheckResult(username, "fragment_sold", False, False)
                 if st == "invalid":
                     return CheckResult(username, "invalid", False, True)
-            elif background and self.pool.size:
-                # Фону не хватило своей доли лимита — запасной канал (бота) не тратим, подождёт
-                return CheckResult(username, "unknown", False, False, source="bot")
 
-            # 4) Свободных аккаунтов нет — MTProto под токеном бота (у него свой, очень жёсткий лимит,
-            #    поэтому только как запасной вариант)
-            resolved = await self.resolver.resolve(username) if self.resolver else "unavailable"
-            if resolved == "occupied":
-                return CheckResult(username, "taken", False, True, source="bot")
-            if resolved == "reserved":
-                return CheckResult(username, "reserved", False, True, source="bot")
-
-            # 5) Ни аккаунты, ни бот не ответили
-            if resolved == "free" and frag["status"] != "error":
-                return CheckResult(username, "free", True, True, source="bot")
+            # Ни аккаунты, ни токены ботов не ответили.
             if (self.resolver and self.resolver.enabled) or self.pool.size:
                 # Точная проверка временно недоступна (аккаунты во FloodWait, бот ограничен).
                 # Профиля на t.me нет и на Fragment ник не продаётся — «вероятно свободен»:

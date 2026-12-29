@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config import DEFAULT_SETTINGS, REF_BURST_COUNT, REF_BURST_MINUTES, REF_MIN_SEARCHES, REF_TIERS
 from database.models import (
     BattleVote,
+    BotToken,
     CryptoInvoice,
     MTProtoAccount,
     NicknameTrap,
@@ -801,6 +802,29 @@ async def set_mtproto_busy(session: AsyncSession, name: str, until: datetime) ->
 
 async def delete_mtproto_account(session: AsyncSession, name: str) -> bool:
     res = await session.execute(delete(MTProtoAccount).where(MTProtoAccount.name == name))
+    await session.commit()
+    return res.rowcount > 0
+
+
+async def list_bot_tokens(session: AsyncSession) -> list[BotToken]:
+    return list((await session.scalars(select(BotToken).order_by(BotToken.created_at))).all())
+
+
+async def save_bot_token(session: AsyncSession, token: str) -> bool:
+    token = token.strip()
+    if not token or await session.get(BotToken, token):
+        return False
+    session.add(BotToken(token=token))
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return False
+    return True
+
+
+async def delete_bot_token(session: AsyncSession, token: str) -> bool:
+    res = await session.execute(delete(BotToken).where(BotToken.token == token))
     await session.commit()
     return res.rowcount > 0
 

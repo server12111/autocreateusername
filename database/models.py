@@ -160,8 +160,17 @@ class MTProtoAccount(Base):
     busy_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class BotToken(Base):
+    """Дополнительный токен Telegram-бота для проверки занятости юзернеймов."""
+
+    __tablename__ = "bot_tokens"
+
+    token: Mapped[str] = mapped_column(String(256), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class FreeName(Base):
-    """Запас свободных ников, найденных в простое. Размер ограничен FreeNamePool.TARGET."""
+    """Ручной запас ников, загруженный администратором и перепроверяемый перед выдачей."""
 
     __tablename__ = "free_names"
 
