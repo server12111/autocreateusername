@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import sqlite3
@@ -191,7 +192,9 @@ async def main() -> None:
     resolver = BotResolver(
         os.path.join(settings.DATA_DIR, "bot_mtproto"), settings.API_ID, settings.API_HASH, settings.BOT_TOKEN
     )
-    await resolver.start()
+    # Подключение большого числа дополнительных токенов может занимать минуты.
+    # Оно не должно блокировать запуск основного Bot API и polling.
+    resolver_start_task = asyncio.create_task(resolver.start(), name="bot-token-resolver-start")
     checker = UsernameChecker(pool, resolver=resolver)
 
     bot = Bot(settings.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -280,6 +283,10 @@ async def main() -> None:
         scheduler.shutdown(wait=False)
         await name_pool.stop()
         await pool.close()
+        if not resolver_start_task.done():
+            resolver_start_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await resolver_start_task
         await resolver.close()
         await close_session()
         await bot.session.close()
