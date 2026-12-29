@@ -154,11 +154,11 @@ class FreeNamePool:
             if name in exclude or not await self._claim(name):
                 continue
             res = await self.checker.check(name, fresh=True)
-            # «Вероятно свободен» из запаса надёжнее нового случайного: аккаунты уже подтверждали его раньше
-            if res.is_free or res.is_likely:
+            # Выдаём только после точного свежего подтверждения Telegram.
+            if res.is_free:
                 return res
-            if res.status == "unknown":
-                # Сервисы не ответили — ник не потерян, возвращаем в запас
+            if res.status in ("unknown", "likely"):
+                # Сервисы не ответили точно — ник не потерян, возвращаем в запас.
                 await self._store([name])
                 return None
             tries += 1
