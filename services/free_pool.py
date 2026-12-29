@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy import delete, func, select
 
@@ -46,11 +47,14 @@ class FreeNamePool:
     QUIET_SEC = 15  # столько секунд без пользовательских поисков — бот «простаивает»
     BATCH = 6  # проверок за раз
     PAUSE = 1.0  # пауза между порциями, сек (бережём лимиты t.me и Fragment)
+    LOW_STOCK_THRESHOLD = 300
 
     def __init__(self, checker: UsernameChecker):
         self.checker = checker
         self._task: asyncio.Task | None = None
         self._store_lock = asyncio.Lock()
+        self._low_stock_notifier: Callable[[str], Awaitable[None]] | None = None
+        self._low_stock_notified: set[int] = set()
         # Сколько ников держать в запасе для каждой длины; обновляется из настроек (bot.apply_limits)
         self.TARGET = {5: 500, 6: 500}
 
@@ -66,6 +70,34 @@ class FreeNamePool:
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+    def set_low_stock_notifier(self, notifier: Callable[[str], Awaitable[None]] | None) -> None:
+        """Устанавливает callback для уведомления администратора о маленьком запасе."""
+        self._low_stock_notifier = notifier
+
+    async def check_low_stock(self) -> None:
+        """Проверяет запас при запуске и отправляет уведомление, если он уже ниже порога."""
+        await asyncio.gather(self._check_low_stock(5), self._check_low_stock(6))
+
+    async def _check_low_stock(self, length: int) -> None:
+        if not self._low_stock_notifier:
+            return
+        async with session_maker() as s:
+            count = await s.scalar(select(func.count()).select_from(FreeName).where(FreeName.length == length)) or 0
+        if count >= self.LOW_STOCK_THRESHOLD:
+            self._low_stock_notified.discard(length)
+            return
+        if length in self._low_stock_notified:
+            return
+        self._low_stock_notified.add(length)
+        try:
+            await self._low_stock_notifier(
+                f"⚠️ Запас ников почти закончился\n\n"
+                f"Для ников длиной <b>{length}</b> осталось: <b>{count}</b>\n"
+                f"Порог уведомления: <b>{self.LOW_STOCK_THRESHOLD}</b>. Загрузите новый .txt через админку."
+            )
+        except Exception:
+            log.exception("Не удалось отправить уведомление о маленьком запасе ников")
 
     # ───────────────────────── запас в БД ─────────────────────────
 
@@ -112,6 +144,8 @@ class FreeNamePool:
                     s.add(FreeName(username=name, length=len(name)))
                 await s.commit()
         added = len(clean - existing)
+        for length in (5, 6):
+            await self._check_low_stock(length)
         return added, skipped + len(existing)
 
     async def _remove(self, names: list[str]) -> None:
@@ -156,12 +190,15 @@ class FreeNamePool:
             res = await self.checker.check(name, fresh=True)
             # Выдаём только после точного свежего подтверждения Telegram.
             if res.is_free:
+                await self._check_low_stock(length)
                 return res
             if res.status in ("unknown", "likely"):
                 # Сервисы не ответили точно — ник не потерян, возвращаем в запас.
                 await self._store([name])
+                await self._check_low_stock(length)
                 return None
             tries += 1
             if tries >= 3:
                 break
+        await self._check_low_stock(length)
         return None

@@ -165,6 +165,16 @@ async def main() -> None:
     name_pool = FreeNamePool(checker)
     dp["name_pool"] = name_pool
 
+    async def notify_admins(text: str) -> None:
+        for admin_id in settings.admin_ids:
+            try:
+                await bot.send_message(admin_id, text)
+            except Exception:
+                log.exception("Не удалось отправить уведомление администратору %s", admin_id)
+
+    name_pool.set_low_stock_notifier(notify_admins)
+    await name_pool.check_low_stock()
+
     db_mw = DbSessionMiddleware()
     captcha_mw = CaptchaMiddleware()
     for observer in (dp.message, dp.callback_query, dp.pre_checkout_query):
