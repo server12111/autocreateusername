@@ -106,12 +106,26 @@ async def sponsor_bonus(call: CallbackQuery, session: AsyncSession, user: User) 
 
 
 async def _reserve_search(
-    event: CallbackQuery | Message, session: AsyncSession, user: User, paid_only: bool = False
+    event: CallbackQuery | Message, session: AsyncSession, user: User, paid_only: bool = False,
+    pool_length: int | None = None,
 ) -> str | None:
     """Списывает поиск. Возвращает источник списания ('premium' | 'free' | 'paid') или None, если нельзя.
     paid_only — режим, который без Premium доступен только за купленные поиски (5 букв)."""
+    if pool_length == 6 and not crud.premium_active(user):
+        six_daily = await crud.six_char_daily_left(session, user)
+        if six_daily is not None and six_daily[0] <= 0:
+            text = f"Дневной лимит 6-символьных ников исчерпан: {six_daily[1]} в сутки. Попробуйте завтра."
+            if isinstance(event, CallbackQuery):
+                await event.answer(text, show_alert=True)
+            else:
+                await event.answer(text)
+            return None
     if crud.premium_active(user):
-        daily = await crud.premium_daily_left(session, user)
+        daily = await (
+            crud.six_char_daily_left(session, user)
+            if pool_length == 6
+            else crud.premium_daily_left(session, user)
+        )
         if daily is None or daily[0] > 0:
             return "premium"
         # Дневной лимит Premium исчерпан — дальше тратим купленные поиски, если они есть
@@ -125,7 +139,14 @@ async def _reserve_search(
             await session.refresh(user)
             if res.rowcount == 1:
                 return "paid"
-        await premium_limit_reached(event, session, user)
+        if pool_length == 6:
+            text = f"Дневной лимит 6-символьных ников исчерпан: {daily[1]} в сутки. Попробуйте завтра."
+            if isinstance(event, CallbackQuery):
+                await event.answer(text, show_alert=True)
+            else:
+                await event.answer(text)
+        else:
+            await premium_limit_reached(event, session, user)
         return None
     cooldown = await crud.get_setting_int(session, "search_cooldown_sec")
     left = cooldown_left(user, cooldown)
@@ -267,7 +288,7 @@ async def _run_search(
     pool_length: int | None,
     paid_only: bool = False,
 ) -> None:
-    source = await _reserve_search(event, session, user, paid_only)
+    source = await _reserve_search(event, session, user, paid_only, pool_length)
     if not source:
         return
     wait_text = f"⏳ <b>{title}</b>\n\nГенерирую варианты и проверяю их в Telegram и на Fragment…"
