@@ -109,7 +109,11 @@ async def captcha_answer(call: CallbackQuery, bot: Bot, session: AsyncSession, u
         await call.answer("⛔️ Вы временно заблокированы. Попробуйте позже", show_alert=True)
         return
 
-    if int(call.data.split(":")[1]) == st["answer"]:
+    parts = (call.data or "").split(":")
+    if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+        await call.answer("Капча устарела, отправьте /start", show_alert=True)
+        return
+    if int(parts[1]) == st["answer"]:
         _captcha.pop(user.tg_id, None)
         user.is_captcha_passed = True
         await session.commit()

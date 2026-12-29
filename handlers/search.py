@@ -419,7 +419,9 @@ async def search_mask_again(call: CallbackQuery, session: AsyncSession, user: Us
 
 @router.callback_query(F.data.startswith("s:save:"))
 async def save_finding(call: CallbackQuery, session: AsyncSession, user: User) -> None:
-    ok = await crud.save_finding(session, user.tg_id, int(call.data.split(":")[2]))
+    parts = (call.data or "").split(":")
+    search_id = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else 0
+    ok = await crud.save_finding(session, user.tg_id, search_id)
     await call.answer("📁 Сохранено в «Мои находки»" if ok else "Не удалось сохранить", show_alert=not ok)
 
 
@@ -771,6 +773,11 @@ def format_statuses(name: str, statuses: dict[str, tuple[str, str]]) -> str:
 
 @router.callback_query(F.data.startswith("trap:del:"))
 async def trap_delete(call: CallbackQuery, session: AsyncSession, user: User) -> None:
-    await crud.delete_trap(session, user.tg_id, int(call.data.split(":")[2]))
+    parts = (call.data or "").split(":")
+    trap_id = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() else 0
+    if not trap_id:
+        await call.answer("Ловушка устарела", show_alert=True)
+        return
+    await crud.delete_trap(session, user.tg_id, trap_id)
     await call.answer("🗑 Ловушка удалена")
     await safe_edit(call, *await _traps_screen(session, user))
