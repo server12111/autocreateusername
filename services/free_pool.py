@@ -91,9 +91,16 @@ class FreeNamePool:
     async def _store(self, names: list[str]) -> None:
         async with self._store_lock:
             async with session_maker() as s:
-                for name in names:
-                    if not await s.get(FreeName, name):
-                        s.add(FreeName(username=name, length=len(name)))
+                unique = set(names)
+                if not unique:
+                    return
+                existing = set(
+                    (await s.scalars(select(FreeName.username).where(FreeName.username.in_(unique)))).all()
+                )
+                s.add_all(
+                    FreeName(username=name, length=len(name))
+                    for name in unique - existing
+                )
                 await s.commit()
 
     async def add_manual_names(self, names: list[str]) -> tuple[int, int]:

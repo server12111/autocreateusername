@@ -3,11 +3,11 @@ import logging
 from collections import defaultdict
 
 from aiogram import Bot
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from database import crud
 from database.base import session_maker
-from database.models import NicknameTrap, utcnow
+from database.models import NicknameTrap, User, utcnow
 from services import social_checker
 from services.username_checker import UsernameChecker
 
@@ -38,14 +38,19 @@ async def _check(checker: UsernameChecker, net: str, name: str) -> bool:
 async def run_sniper_cycle(bot: Bot, checker: UsernameChecker) -> None:
     """Один проход «Ловушки на ник»: проверяет все активные ловушки Premium-пользователей."""
     async with session_maker() as session:
-        traps = await crud.get_active_traps(session)
-        if not traps:
+        rows = (
+            await session.execute(
+                select(NicknameTrap, User)
+                .join(User, User.tg_id == NicknameTrap.user_id)
+                .where(NicknameTrap.is_active.is_(True))
+            )
+        ).all()
+        if not rows:
             return
 
         by_target = defaultdict(list)  # (сеть, ник) -> ID ловушек
-        for trap in traps:
-            user = await crud.get_user(session, trap.user_id)
-            if not user or user.is_banned or not crud.premium_active(user):
+        for trap, user in rows:
+            if user.is_banned or not crud.premium_active(user):
                 continue
             for net in trap_networks(trap):
                 by_target[(net, trap.target_username.lower())].append(trap.id)
