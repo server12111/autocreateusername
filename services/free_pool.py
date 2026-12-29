@@ -1,7 +1,7 @@
 """Запас заранее найденных свободных ников: пользователь получает ник почти мгновенно.
 
 Пока ботом никто не ищет, фоновый воркер ищет свободные 5- и 6-буквенные ники и складывает
-их в таблицу free_names, а в остальное свободное время перепроверяет старые запасы.
+их в таблицу free_names, а перед выдачей перепроверяет выбранный ник.
 Если в пуле есть аккаунт, отданный только пользователям (MTProtoPool._reserved), воркер работает
 постоянно — пользователям хватает этого аккаунта. Иначе на время поиска пользователя воркер
 встаёт на паузу, чтобы не отнимать лимиты проверок. При выдаче ник ещё раз проверяется — и только
@@ -16,7 +16,6 @@ import asyncio
 import logging
 import time
 from contextlib import contextmanager
-from datetime import timedelta
 
 from sqlalchemy import delete, func, select
 
@@ -60,9 +59,6 @@ activity = _Activity()
 
 class FreeNamePool:
     QUIET_SEC = 15  # столько секунд без пользовательских поисков — бот «простаивает»
-    # Ник в запасе перепроверяется раз в 6 часов: при большом запасе чаще — сожжёт лимиты аккаунтов,
-    # а перед выдачей ник всё равно проверяется заново
-    RECHECK_AFTER = timedelta(hours=6)
     BATCH = 6  # проверок за раз
     PAUSE = 1.0  # пауза между порциями, сек (бережём лимиты t.me и Fragment)
 
@@ -195,8 +191,9 @@ class FreeNamePool:
                     # Фоновая доля лимита аккаунтов на этот час исчерпана или все во FloodWait — ждём
                     await asyncio.sleep(30)
                     continue
-                # Сначала перепроверка устаревших (её мало), иначе пока запас не полон — она бы не шла
-                if await self._recheck_step() or await self._refill_step():
+                # Проверка запаса выполняется только перед выдачей пользователю в take().
+                # Фон занимается лишь пополнением пустых позиций.
+                if await self._refill_step():
                     await asyncio.sleep(self.PAUSE)
                 else:
                     await asyncio.sleep(10)  # запас полный и свежий
@@ -231,28 +228,4 @@ class FreeNamePool:
             log.info("Запас ников: +%s (%d букв)", ", ".join(free), length)
         if results and all(r.status == "unknown" for r in results):
             raise CheckerUnavailable()
-        return True
-
-    async def _recheck_step(self) -> bool:
-        """Перепроверяет самые давно проверенные ники. False — перепроверять нечего."""
-        border = utcnow() - self.RECHECK_AFTER
-        async with session_maker() as s:
-            stale = list(
-                (
-                    await s.scalars(
-                        select(FreeName.username)
-                        .where(FreeName.checked_at < border)
-                        .order_by(FreeName.checked_at)
-                        .limit(self.BATCH)
-                    )
-                ).all()
-            )
-        if not stale:
-            return False
-        results = await asyncio.gather(*(self.checker.check(n, fresh=True, background=True) for n in stale))
-        await self._touch([r.username for r in results if r.is_free or r.status in ("unknown", "likely")])
-        gone = [r.username for r in results if not r.is_free and r.status not in ("unknown", "likely")]
-        if gone:
-            await self._remove(gone)
-            log.info("Запас ников: заняты, удалены — %s", ", ".join(gone))
         return True
