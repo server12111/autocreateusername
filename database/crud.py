@@ -120,6 +120,7 @@ async def find_user(session: AsyncSession, query: str) -> User | None:
 
 
 async def get_or_create_user(session: AsyncSession, tg_user) -> tuple[User, bool]:
+    now = utcnow()
     user = await get_user(session, tg_user.id)
     if user:
         changed = False
@@ -136,6 +137,14 @@ async def get_or_create_user(session: AsyncSession, tg_user) -> tuple[User, bool
         if user.is_blocked_bot:
             user.is_blocked_bot = False
             changed = True
+        # Любое возвращение пользователя начинает новый цикл напоминаний.
+        if user.inactivity_reminder_stage:
+            user.inactivity_reminder_stage = 0
+            changed = True
+        # Не пишем last_seen_at на каждый апдейт, чтобы не создавать лишнюю нагрузку на SQLite.
+        if user.last_seen_at is None or now - user.last_seen_at >= timedelta(minutes=5):
+            user.last_seen_at = now
+            changed = True
         if changed:
             await session.commit()
         return user, False
@@ -147,6 +156,7 @@ async def get_or_create_user(session: AsyncSession, tg_user) -> tuple[User, bool
         lang=(tg_user.language_code or "ru")[:8],
         is_tg_premium=bool(getattr(tg_user, "is_premium", False)),
         free_searches_left=await get_setting_int(session, "start_free_searches"),
+        last_seen_at=now,
     )
     session.add(user)
     try:
@@ -156,6 +166,50 @@ async def get_or_create_user(session: AsyncSession, tg_user) -> tuple[User, bool
         await session.rollback()
         return await get_user(session, tg_user.id), False
     return user, True
+
+
+INACTIVITY_STAGES = ((3, 1), (7, 2), (30, 3))
+
+
+async def inactive_reengagement_due(session: AsyncSession) -> list[tuple[User, int, int]]:
+    """Возвращает неактивных пользователей и следующий этап напоминания.
+
+    Этапы идут один раз за цикл неактивности: 3, 7 и 30 дней. После любого
+    возвращения пользователя get_or_create_user сбрасывает этап в ноль.
+    """
+    now = utcnow()
+    rows = (
+        await session.scalars(
+            select(User).where(
+                User.is_banned.is_(False),
+                User.is_blocked_bot.is_(False),
+                or_(User.premium_until.is_(None), User.premium_until <= now),
+            )
+        )
+    ).all()
+    due: list[tuple[User, int, int]] = []
+    for user in rows:
+        # У старых записей last_seen_at отсутствует, поэтому берём дату регистрации.
+        last_seen = user.last_seen_at or user.registered_at
+        days = (now - last_seen).total_seconds() / 86400
+        for threshold, stage in reversed(INACTIVITY_STAGES):
+            if days >= threshold and user.inactivity_reminder_stage < stage:
+                due.append((user, threshold, stage))
+                break
+    return due
+
+
+async def mark_inactive_reengagement(
+    session: AsyncSession, user: User, stage: int, discount_pct: int, now: datetime | None = None
+) -> None:
+    """Фиксирует отправленное напоминание, начисляет поиск и скидку на 24 часа."""
+    now = now or utcnow()
+    user.inactivity_reminder_stage = stage
+    user.free_searches_left += 1
+    if discount_pct > 0:
+        user.discount_pct = discount_pct
+        user.discount_until = now + timedelta(hours=24)
+    await session.commit()
 
 
 def premium_active(user: User) -> bool:

@@ -12,7 +12,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from config import settings
+from config import PREMIUM_PLANS, settings
 from database import crud
 from database.base import engine, init_db, session_maker
 from database.models import msk, utcnow
@@ -117,6 +117,46 @@ async def premium_reminders(bot: Bot, session) -> None:
             log.info("Напоминание о Premium не доставлено %s: %r", user.tg_id, e)
 
 
+_INACTIVE_TEXTS = {
+    3: (
+        "👋 <b>Давно вас не видели</b>\n\n"
+        "Загляните в NameHunter — мы приготовили для вас новый поиск и скидку на Premium.\n\n"
+        "🎁 Вам уже начислен <b>1 бесплатный поиск</b>.\n"
+        "⚡️ Скидка на Premium действует только <b>24 часа</b>."
+    ),
+    7: (
+        "💌 <b>NameHunter скучает</b>\n\n"
+        "Прошла целая неделя. Вернитесь и найдите ник, который ещё никто не успел занять.\n\n"
+        "🎁 Заберите <b>1 бесплатный поиск</b> и скидку на Premium — предложение сгорит через <b>24 часа</b>."
+    ),
+    30: (
+        "🌟 <b>Возвращайтесь — для вас есть подарок</b>\n\n"
+        "Месяц без NameHunter — слишком долго. Мы оставили вам <b>1 бесплатный поиск</b> и скидку на Premium.\n\n"
+        "⏳ Условия действуют всего <b>24 часа</b>."
+    ),
+}
+
+
+async def inactive_reengagement(bot: Bot, session) -> None:
+    """Возвращает пользователей после 3, 7 и 30 дней без входа."""
+    pct = min(await crud.get_setting_int(session, "renew_discount_pct"), 90)
+    for user, threshold, stage in await crud.inactive_reengagement_due(session):
+        try:
+            await bot.send_message(
+                user.tg_id,
+                _INACTIVE_TEXTS[threshold],
+                reply_markup=inline.premium_plans_kb(
+                    {key: max(1, round(price * (100 - pct) / 100)) for key, (_, price) in PREMIUM_PLANS.items()}
+                    if pct else None,
+                    pct,
+                ),
+            )
+        except Exception as error:
+            log.info("Напоминание о возвращении не доставлено %s: %r", user.tg_id, error)
+            continue
+        await crud.mark_inactive_reengagement(session, user, stage, pct)
+
+
 async def init_with_recovery() -> bool:
     while True:
         try:
@@ -211,6 +251,9 @@ async def main() -> None:
     scheduler.add_job(apply_limits, "interval", seconds=60, args=[pool, name_pool])
     scheduler.add_job(pool.keepalive, "interval", hours=24, max_instances=1, coalesce=True)
     scheduler.add_job(premium_expiry, "interval", minutes=5, args=[bot])
+    scheduler.add_job(
+        inactive_reengagement, "interval", hours=1, args=[bot], max_instances=1, coalesce=True,
+    )
     scheduler.add_job(
         poll_crypto_invoices, "interval", seconds=30, args=[bot], max_instances=1, coalesce=True,
     )

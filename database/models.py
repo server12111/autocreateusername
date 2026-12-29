@@ -40,6 +40,9 @@ class User(Base):
     paid_searches_left: Mapped[int] = mapped_column(Integer, default=0)
     total_searches_done: Mapped[int] = mapped_column(Integer, default=0)
     last_search_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Последний вход в бота и этап напоминания о возвращении.
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    inactivity_reminder_stage: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_bonus_claim: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     referrer_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     referrals_count: Mapped[int] = mapped_column(Integer, default=0)
