@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import time
 
 from aiogram import Bot
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware, NextRequestMiddlewareType
@@ -195,27 +194,20 @@ class UiStyleMiddleware(BaseRequestMiddleware):
         if not isinstance(method, (SendMessage, EditMessageText, EditMessageReplyMarkup, SendPhoto)):
             return await make_request(bot, method)
 
-        global _emoji_off_until
         emap, colors = await load_config()
-        if emap and time.time() < _emoji_off_until:
-            emap = None
         try:
             return await make_request(bot, _styled(method, emap, colors))
         except TelegramBadRequest as e:
             if not emap or any(s in str(e).lower() for s in _NOT_STYLE_ERRORS):
                 raise
-            # Например, у владельца бота нет Telegram Premium: отключаем премиум-эмодзи на час,
-            # цветные кнопки оставляем
-            _emoji_off_until = time.time() + 3600
-            log.warning("Премиум-эмодзи отклонены Telegram (%s) — отключены на 1 час", e)
+            # Откатываем только этот запрос. Одна проблемная иконка не должна
+            # отключать премиум-эмодзи во всех последующих сообщениях на час.
+            log.warning("Премиум-эмодзи отклонены Telegram для одного запроса (%s)", e)
             return await make_request(bot, _styled(method, None, colors))
 
 
 # Ошибки, не связанные с оформлением, — повторять запрос без него бессмысленно
 _NOT_STYLE_ERRORS = ("not modified", "not found", "can't be edited", "message to edit", "chat not found")
-_emoji_off_until = 0.0
-
-
 def _styled(method: TelegramMethod, emap: EmojiMap | None, colors: bool) -> TelegramMethod:
     update = {}
     markup = getattr(method, "reply_markup", None)
