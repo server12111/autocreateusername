@@ -69,6 +69,7 @@ class FreeNamePool:
     def __init__(self, checker: UsernameChecker):
         self.checker = checker
         self._task: asyncio.Task | None = None
+        self._store_lock = asyncio.Lock()
         # Сколько ников держать в запасе для каждой длины; обновляется из настроек (bot.apply_limits)
         self.TARGET = {5: 500, 6: 500}
 
@@ -92,11 +93,12 @@ class FreeNamePool:
             return {length: count for length, count in rows.all()}
 
     async def _store(self, names: list[str]) -> None:
-        async with session_maker() as s:
-            for name in names:
-                if not await s.get(FreeName, name):
-                    s.add(FreeName(username=name, length=len(name)))
-            await s.commit()
+        async with self._store_lock:
+            async with session_maker() as s:
+                for name in names:
+                    if not await s.get(FreeName, name):
+                        s.add(FreeName(username=name, length=len(name)))
+                await s.commit()
 
     async def add_manual_names(self, names: list[str]) -> tuple[int, int]:
         """Добавляет вручную подготовленные ники в запас.
@@ -114,11 +116,12 @@ class FreeNamePool:
             clean.add(name)
         if not clean:
             return 0, skipped
-        async with session_maker() as s:
-            existing = set((await s.scalars(select(FreeName.username).where(FreeName.username.in_(clean)))).all())
-            for name in sorted(clean - existing):
-                s.add(FreeName(username=name, length=len(name)))
-            await s.commit()
+        async with self._store_lock:
+            async with session_maker() as s:
+                existing = set((await s.scalars(select(FreeName.username).where(FreeName.username.in_(clean)))).all())
+                for name in sorted(clean - existing):
+                    s.add(FreeName(username=name, length=len(name)))
+                await s.commit()
         added = len(clean - existing)
         return added, skipped + len(existing)
 

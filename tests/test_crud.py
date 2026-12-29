@@ -146,6 +146,23 @@ def test_manual_name_import_filters_and_deduplicates():
     run(flow())
 
 
+def test_manual_name_import_can_run_concurrently():
+    async def flow():
+        from services.free_pool import FreeNamePool
+        from services.mtproto_pool import MTProtoPool
+        from services.username_checker import UsernameChecker
+
+        pool = FreeNamePool(UsernameChecker(MTProtoPool("no_dir", 0, "")))
+        results = await asyncio.gather(
+            pool.add_manual_names(["qwert", "asdfg"]),
+            pool.add_manual_names(["qwert", "zxcvb"]),
+        )
+        assert sum(added for added, _ in results) == 3
+        assert (await pool.stock()).get(5, 0) >= 3
+
+    run(flow())
+
+
 def test_premium_daily_left_and_found_today():
     make_user(2005)
 
