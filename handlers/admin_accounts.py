@@ -173,15 +173,15 @@ async def bot_tokens_input(message: Message, checker: UsernameChecker, state: FS
         await message.answer("Отправьте токены ботов")
         return
     good, bad = [], []
-    for token in tokens[:20]:
+    # Обрабатываем всю присланную пачку. Раньше здесь был срез [:20],
+    # из-за чего остальные токены терялись без возможности повторной обработки.
+    for token in tokens:
         ok, info = await resolver.add_token(token)
         (good if ok else bad).append((token, info))
     if good:
         checker.clear_cache()
     await state.clear()
     lines = [f"✅ Добавлено: <b>{len(good)}</b>", f"❌ Не добавлено: <b>{len(bad)}</b>"]
-    if len(tokens) > 20:
-        lines.append(f"⚠️ Обработаны первые 20 токенов из {len(tokens)}")
     if bad:
         lines.append("\n".join(f"• <code>{html.escape(t[:8])}…</code>: {html.escape(i[:120])}" for t, i in bad[:5]))
     await message.answer("\n".join(lines), reply_markup=_bot_tokens_screen(checker)[1])
