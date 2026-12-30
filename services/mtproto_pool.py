@@ -88,6 +88,7 @@ class BotResolver:
         self.bot_token = bot_token
         self.client: TelegramClient | None = None  # обратная совместимость с диагностикой
         self._workers: list[dict] = []
+        self._token_lock = asyncio.Lock()
         self._next_worker = 0
         self.busy_until = 0.0
         self.last_error = ""  # для диагностики в админке
@@ -126,64 +127,72 @@ class BotResolver:
             log.info("MTProto: дополнительные токены ботов не добавлены, проверка через них выключена")
 
     async def add_token(self, token: str, persist: bool = True) -> tuple[bool, str]:
-        token = token.strip()
-        if token == self.bot_token:
-            return False, "основной токен уже используется самим ботом"
-        if not token or any(item["token"] == token for item in self._workers):
-            return False, "такой токен уже подключён"
-        if not self.api_id or not self.api_hash:
-            return False, "не заданы API_ID/API_HASH"
-        client = TelegramClient(
-            StringSession(), self.api_id, self.api_hash, flood_sleep_threshold=0, receive_updates=False
-        )
-        try:
-            await asyncio.wait_for(client.start(bot_token=token), timeout=self.CONNECT_TIMEOUT)
-            me = await client.get_me()
-        except asyncio.TimeoutError:
+        async with self._token_lock:
+            token = token.strip()
+            if token == self.bot_token:
+                return False, "основной токен уже используется самим ботом"
+            if not token or any(item["token"] == token for item in self._workers):
+                return False, "такой токен уже подключён"
+            if not self.api_id or not self.api_hash:
+                return False, "не заданы API_ID/API_HASH"
+            client = TelegramClient(
+                StringSession(), self.api_id, self.api_hash, flood_sleep_threshold=0, receive_updates=False
+            )
             try:
-                await client.disconnect()
-            except Exception:
-                pass
-            return False, f"подключение не ответило за {self.CONNECT_TIMEOUT} сек"
-        except Exception as error:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            return False, f"{type(error).__name__}: {error}"
-        if persist:
-            try:
-                async with session_maker() as session:
-                    await crud.save_bot_token(session, token)
+                await asyncio.wait_for(client.start(bot_token=token), timeout=self.CONNECT_TIMEOUT)
+                me = await client.get_me()
+            except asyncio.TimeoutError:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                return False, f"подключение не ответило за {self.CONNECT_TIMEOUT} сек"
+            except asyncio.CancelledError:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                raise
             except Exception as error:
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
-                return False, f"не удалось сохранить токен: {type(error).__name__}: {error}"
-        self._workers.append({
-            "token": token,
-            "client": client,
-            "lock": asyncio.Lock(),
-            "last_call": 0.0,
-            "busy_until": 0.0,
-        })
-        return True, getattr(me, "username", None) or getattr(me, "first_name", None) or "бот"
+                return False, f"{type(error).__name__}: {error}"
+            if persist:
+                try:
+                    async with session_maker() as session:
+                        await crud.save_bot_token(session, token)
+                except Exception as error:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    return False, f"не удалось сохранить токен: {type(error).__name__}: {error}"
+            self._workers.append({
+                "token": token,
+                "client": client,
+                "lock": asyncio.Lock(),
+                "last_call": 0.0,
+                "busy_until": 0.0,
+            })
+            return True, getattr(me, "username", None) or getattr(me, "first_name", None) or "бот"
 
     async def remove_token(self, token: str) -> bool:
-        item = next((row for row in self._workers if row["token"] == token), None)
-        if item:
-            async with item["lock"]:
-                if item in self._workers:
-                    self._workers.remove(item)
-                try:
-                    await item["client"].disconnect()
-                except Exception:
-                    pass
-        async with session_maker() as session:
-            deleted = await crud.delete_bot_token(session, token)
-        self.client = self._workers[0]["client"] if self._workers else None
-        return bool(item or deleted)
+        async with self._token_lock:
+            item = next((row for row in self._workers if row["token"] == token), None)
+            if item:
+                async with item["lock"]:
+                    if item in self._workers:
+                        self._workers.remove(item)
+                    try:
+                        await item["client"].disconnect()
+                    except Exception:
+                        pass
+            async with session_maker() as session:
+                deleted = await crud.delete_bot_token(session, token)
+            self.client = self._workers[0]["client"] if self._workers else None
+            return bool(item or deleted)
 
     def token_info(self) -> list[tuple[str, bool, int]]:
         now = time.time()

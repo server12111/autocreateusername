@@ -90,6 +90,51 @@ def test_pool_stats_shape():
     assert "interval" in stats[0] and "hour" in stats[0] and stats[0]["frozen"] is False
 
 
+def test_bot_resolver_serializes_tokens_and_disconnects_cancelled_clients(monkeypatch):
+    from types import SimpleNamespace
+
+    from services import mtproto_pool
+
+    class FakeClient:
+        instances = []
+        started = asyncio.Event()
+
+        def __init__(self, *args, **kwargs):
+            self.disconnected = False
+            self.instances.append(self)
+
+        async def start(self, **kwargs):
+            self.started.set()
+            await asyncio.sleep(0.01)
+
+        async def get_me(self):
+            return SimpleNamespace(username="test_bot")
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    monkeypatch.setattr(mtproto_pool, "TelegramClient", FakeClient)
+
+    async def flow():
+        resolver = mtproto_pool.BotResolver("unused", 1, "hash", "main")
+        results = await asyncio.gather(
+            resolver.add_token("duplicate", persist=False),
+            resolver.add_token("duplicate", persist=False),
+        )
+        assert sorted(result[0] for result in results) == [False, True]
+        assert len(resolver._workers) == 1
+
+        FakeClient.started.clear()
+        pending = asyncio.create_task(resolver.add_token("cancelled", persist=False))
+        await FakeClient.started.wait()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert FakeClient.instances[-1].disconnected is True
+        await resolver.close()
+
+    asyncio.run(flow())
+
+
 # ───────────────────────── admin_db ─────────────────────────
 
 def _make_valid_db(path: str) -> None:
