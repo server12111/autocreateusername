@@ -242,6 +242,16 @@ def profile_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def findings_kb(page: int, page_count: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    if page > 1:
+        kb.button(text="⬅️ Предыдущая", callback_data=f"prof:finds:{page - 1}")
+    if page < page_count:
+        kb.button(text="Следующая ➡️", callback_data=f"prof:finds:{page + 1}")
+    kb.row(InlineKeyboardButton(text="🔙 В профиль", callback_data="menu:profile"))
+    return kb.as_markup()
+
+
 def back_kb(data: str = "menu:main", text: str = "🔙 Назад") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     _back(kb, data, text)

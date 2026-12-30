@@ -219,3 +219,56 @@ def test_cleanup_old_records_keeps_saved():
             assert "oldfree" not in names     # старые несохранённые удалены
     from sqlalchemy import select
     run(flow())
+
+
+def test_findings_pages_include_all_saved_nicknames(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from database.models import SearchHistory
+    from handlers import profile
+
+    async def flow():
+        async with session_maker() as session:
+            user, _ = await crud.get_or_create_user(session, TgUser(5201))
+            other, _ = await crud.get_or_create_user(session, TgUser(5202))
+            old = utcnow() - timedelta(days=40)
+            session.add_all([
+                SearchHistory(user_id=user.tg_id, username_query=f"saved_{i:02}", created_at=old, is_saved=True)
+                for i in range(22)
+            ])
+            session.add_all([
+                SearchHistory(user_id=user.tg_id, username_query="recent", status_detail="social"),
+                SearchHistory(user_id=user.tg_id, username_query="taken", status_detail="taken"),
+                SearchHistory(user_id=other.tg_id, username_query="other_saved", is_saved=True),
+            ])
+            await session.commit()
+            await crud.cleanup_old_records(session)
+
+            edit = AsyncMock()
+            monkeypatch.setattr(profile, "safe_edit", edit)
+            call = SimpleNamespace(data="prof:finds", answer=AsyncMock())
+
+            async def open_page(callback):
+                call.data = callback
+                await profile.router.propagate_event(update_type="callback_query", event=call, session=session, user=user)
+                _, text, markup = edit.await_args.args
+                buttons = [[button.callback_data for button in row] for row in markup.inline_keyboard]
+                names = [line.split("@", 1)[1].split("</b>", 1)[0] for line in text.splitlines() if "<b>@" in line]
+                return text, buttons, names
+
+            first, buttons, first_names = await open_page("prof:finds")
+            assert "Страница 1 из 3" in first
+            assert buttons == [["prof:finds:2"], ["menu:profile"]]
+            second, buttons, second_names = await open_page(buttons[0][0])
+            assert "Страница 2 из 3" in second
+            assert buttons == [["prof:finds:1", "prof:finds:3"], ["menu:profile"]]
+            last, buttons, last_names = await open_page(buttons[0][1])
+            assert "Страница 3 из 3" in last
+            assert buttons == [["prof:finds:2"], ["menu:profile"]]
+            assert [len(first_names), len(second_names), len(last_names)] == [10, 10, 3]
+            assert first_names + second_names + last_names == [f"saved_{i:02}" for i in reversed(range(22))] + ["recent"]
+            assert (await open_page("prof:finds:99"))[2] == last_names
+            assert (await open_page("prof:finds:0"))[2] == first_names
+
+    run(flow())

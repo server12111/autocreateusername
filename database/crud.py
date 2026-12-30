@@ -533,18 +533,25 @@ async def save_finding(session: AsyncSession, user_id: int, search_id: int) -> b
     return True
 
 
-async def get_findings(session: AsyncSession, user_id: int, limit: int = 10) -> list[SearchHistory]:
-    return list(
-        (
-            await session.scalars(
-                select(SearchHistory)
-                # social — найден поиском «Свободный везде» без проверки Telegram
-                .where(SearchHistory.user_id == user_id, SearchHistory.status_detail.in_(("free", "social")))
-                .order_by(SearchHistory.is_saved.desc(), SearchHistory.created_at.desc())
-                .limit(limit)
-            )
-        ).all()
+async def get_findings_page(
+    session: AsyncSession, user_id: int, page: int = 1, page_size: int = 10
+) -> tuple[list[SearchHistory], int, int]:
+    """Возвращает находки, фактический номер страницы и количество страниц."""
+    filters = (
+        SearchHistory.user_id == user_id,
+        or_(SearchHistory.is_saved.is_(True), SearchHistory.status_detail.in_(("free", "social"))),
     )
+    total = await session.scalar(select(func.count()).select_from(SearchHistory).where(*filters)) or 0
+    page_count = max(1, (total + page_size - 1) // page_size)
+    page = max(1, min(page, page_count))
+    rows = await session.scalars(
+        select(SearchHistory)
+        .where(*filters)
+        .order_by(SearchHistory.is_saved.desc(), SearchHistory.created_at.desc(), SearchHistory.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return list(rows.all()), page, page_count
 
 
 async def recently_checked_by_user(session: AsyncSession, user_id: int, since_hours: int = 24) -> set[str]:
