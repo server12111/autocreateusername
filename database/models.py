@@ -179,6 +179,7 @@ class FreeName(Base):
 
     username: Mapped[str] = mapped_column(String(32), primary_key=True)
     length: Mapped[int] = mapped_column(Integer, index=True)
+    manual: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     found_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     checked_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 

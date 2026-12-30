@@ -101,10 +101,21 @@ class BotResolver:
     MIN_INTERVAL = 1.0  # пауза между запросами бота: у ботов лимит на resolveUsername особенно жёсткий
     MAX_WAIT = 20  # короткий FloodWait пережидаем, длинный — отдаём «unavailable»
     CONNECT_TIMEOUT = 15  # один неисправный дополнительный токен не должен блокировать запуск бота
+    BACKGROUND_SHARE = 0.7
+    HOUR_LIMIT = 300
 
     @property
     def enabled(self) -> bool:
         return bool(self._workers)
+
+    @property
+    def background_available(self) -> bool:
+        now = time.time()
+        return any(
+            row["busy_until"] <= now and (now - row["hour_start"] >= 3600
+            or row["hour_count"] < self.HOUR_LIMIT * self.BACKGROUND_SHARE)
+            for row in self._workers[:len(self._workers) * 7 // 10]
+        )
 
     async def start(self) -> None:
         if not self.api_id or not self.api_hash:
@@ -175,6 +186,8 @@ class BotResolver:
                 "lock": asyncio.Lock(),
                 "last_call": 0.0,
                 "busy_until": 0.0,
+                "hour_start": time.time(),
+                "hour_count": 0,
             })
             return True, getattr(me, "username", None) or getattr(me, "first_name", None) or "бот"
 
@@ -216,9 +229,11 @@ class BotResolver:
             except Exception:
                 pass
 
-    async def resolve(self, username: str) -> str:
+    async def resolve(self, username: str, background: bool = False) -> str:
         """occupied | free | reserved | unavailable"""
         workers = list(self._workers)
+        if background:
+            workers = workers[:len(workers) * 7 // 10]
         if not workers:
             return "unavailable"
         for offset in range(len(workers)):
@@ -227,6 +242,11 @@ class BotResolver:
             async with item["lock"]:
                 if item not in self._workers:
                     continue
+                if time.time() - item["hour_start"] >= 3600:
+                    item["hour_start"], item["hour_count"] = time.time(), 0
+                quota = self.HOUR_LIMIT * (self.BACKGROUND_SHARE if background else 1.0)
+                if item["hour_count"] >= quota:
+                    continue
                 wait = item["busy_until"] - time.time()
                 if wait > self.MAX_WAIT:
                     continue
@@ -234,6 +254,7 @@ class BotResolver:
                 if pause > 0:
                     await asyncio.sleep(pause)
                 item["last_call"] = time.time()
+                item["hour_count"] += 1
                 self._next_worker = (index + 1) % len(workers)
                 try:
                     await item["client"](ResolveUsernameRequest(username=username))
@@ -255,12 +276,10 @@ class BotResolver:
 class MTProtoPool:
     """Пул Telethon-аккаунтов с бережным темпом запросов, часовым лимитом и обходом FloodWait."""
 
-    BACKGROUND_SHARE = 0.6  # фоновым задачам (запас ников) — не больше 60% часового лимита аккаунта
+    BACKGROUND_SHARE = 0.7  # недельной перепроверке — не больше 70% часового лимита аккаунта
     MAX_SLOW = 8.0  # максимум замедления после серии FloodWait
     FROZEN_PAUSE = 6 * 3600  # замороженный аккаунт перепробуем раз в 6 часов (вдруг заморозку сняли)
-    # Каждый пятый готовый аккаунт (минимум один, если готовы хотя бы два) не тратится на фоновый запас:
-    # он проверяет ники только для пользователей — в поиске и перед выдачей ника из запаса — и в своём темпе
-    RESERVED_EVERY = 5
+    # 30% готовых аккаунтов остаются для пользовательских проверок и проверки перед выдачей.
     RESERVED_INTERVAL = 1.0
     BACKGROUND_SLOWDOWN = 2
     WARMUP = 3600  # только что добавленный аккаунт час не проверяет ники: сразу после входа Telegram режет быстрее
@@ -287,9 +306,7 @@ class MTProtoPool:
     def _reserved(self) -> list[_Worker]:
         """Аккаунты, отданные только пользователям (выбираются среди готовых, по порядку добавления)."""
         ready = [w for w in self.workers if w.ready]
-        if len(ready) < 2:
-            return []
-        return ready[: max(1, len(ready) // self.RESERVED_EVERY)]
+        return ready[:len(ready) - len(ready) * 7 // 10]
 
     def _candidates(self, background: bool) -> list[_Worker]:
         quota = self._quota(background)

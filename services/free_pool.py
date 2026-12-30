@@ -1,4 +1,4 @@
-"""Ручной запас ников, который перепроверяется только непосредственно перед выдачей."""
+"""Запас ников с фоновым пополнением, еженедельной проверкой и проверкой перед выдачей."""
 
 import asyncio
 import logging
@@ -6,13 +6,15 @@ import time
 from contextlib import contextmanager
 from collections.abc import Awaitable, Callable
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Integer, delete, func, select, update
 
 from database.base import session_maker
 from database.models import FreeName, utcnow
 from services.username_checker import (
     CheckResult,
+    CheckerUnavailable,
     UsernameChecker,
+    generate_nice,
     is_valid_username,
     normalize,
 )
@@ -47,7 +49,8 @@ class FreeNamePool:
     QUIET_SEC = 15  # столько секунд без пользовательских поисков — бот «простаивает»
     BATCH = 6  # проверок за раз
     PAUSE = 1.0  # пауза между порциями, сек (бережём лимиты t.me и Fragment)
-    LOW_STOCK_THRESHOLDS = {5: 300, 6: 1000}
+    RESERVE = 100
+    LOW_STOCK_THRESHOLDS = {5: 100, 6: 100}
 
     def __init__(self, checker: UsernameChecker):
         self.checker = checker
@@ -55,12 +58,10 @@ class FreeNamePool:
         self._store_lock = asyncio.Lock()
         self._low_stock_notifier: Callable[[str], Awaitable[None]] | None = None
         self._low_stock_notified: set[int] = set()
-        # Сколько ников держать в запасе для каждой длины; обновляется из настроек (bot.apply_limits)
-        self.TARGET = {5: 500, 6: 500}
 
     def start(self) -> None:
-        # Автоматический подбор отключён. Запас пополняется только через админскую загрузку .txt.
-        self._task = None
+        if not self._task:
+            self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
         if self._task:
@@ -100,6 +101,100 @@ class FreeNamePool:
         except Exception:
             log.exception("Не удалось отправить уведомление о маленьком запасе ников")
 
+    async def weekly_recheck(self) -> dict[str, int]:
+        """Раз в неделю перепроверяет весь ручной запас с фоновой квотой ресурсов."""
+        started = utcnow()
+        cursor = ""
+        checked = removed = kept = 0
+        while True:
+            async with session_maker() as session:
+                chunk = list(await session.scalars(
+                    select(FreeName.username)
+                    .where(
+                        FreeName.username > cursor,
+                        (FreeName.found_at.is_(None) | (FreeName.found_at <= started)),
+                    )
+                    .order_by(FreeName.username).limit(self.BATCH)
+                ))
+            if not chunk:
+                break
+            cursor = chunk[-1]
+            results = await asyncio.gather(
+                *(self.checker.check(name, fresh=True, background=True) for name in chunk),
+                return_exceptions=True,
+            )
+            errors = sum(isinstance(result, BaseException) for result in results)
+            if errors:
+                log.warning("Недельная перепроверка: %d запросов завершились ошибкой", errors)
+            results = [result for result in results if isinstance(result, CheckResult)]
+            checked += len(results)
+            removable = [result.username for result in results if result.status not in ("free", "unknown", "likely")]
+            retained = [result.username for result in results if result.status in ("free", "unknown", "likely")]
+            if removable:
+                await self._remove(removable)
+                removed += len(removable)
+            if retained:
+                await self._touch(retained)
+                kept += len(retained)
+            if len(chunk) == self.BATCH:
+                await asyncio.sleep(self.PAUSE)
+        await self._check_low_stock(5)
+        await self._check_low_stock(6)
+        log.info("Недельная перепроверка запаса: проверено %d, оставлено %d, удалено %d", checked, kept, removed)
+        return {"checked": checked, "kept": kept, "removed": removed}
+
+    async def _refill_length(self) -> int | None:
+        stock = await self.stock()
+        if stock.get(5, 0) < self.RESERVE:
+            return 5
+        if stock.get(6, 0) < self.RESERVE and stock.get(6, 0) <= stock.get(5, 0):
+            async with session_maker() as session:
+                manual = await session.scalar(select(FreeName.username).where(
+                    FreeName.length == 6, FreeName.manual.is_(True),
+                ).limit(1))
+            if manual is None:
+                return 6
+        return None
+
+    async def _run(self) -> None:
+        await asyncio.sleep(5)
+        while True:
+            try:
+                pool = self.checker.pool
+                resolver = self.checker.resolver
+                if not pool.has_capacity(background=True) and not (resolver and resolver.background_available):
+                    await asyncio.sleep(30)
+                    continue
+                length = await self._refill_length()
+                if length is None:
+                    await asyncio.sleep(30)
+                    continue
+                names = set()
+                for _ in range(self.BATCH * 50):
+                    if len(names) >= self.BATCH:
+                        break
+                    name = generate_nice(length)
+                    if is_valid_username(name):
+                        names.add(name)
+                results = await asyncio.gather(
+                    *(self.checker.check(name, background=True) for name in names),
+                    return_exceptions=True,
+                )
+                free = [result.username for result in results if isinstance(result, CheckResult)
+                        and result.is_free and result.source in ("bot", "mtproto")]
+                if free:
+                    await self._store(free, refill_length=length)
+                if all(isinstance(result, BaseException) or result.status == "unknown" for result in results):
+                    raise CheckerUnavailable()
+                await asyncio.sleep(self.PAUSE)
+            except asyncio.CancelledError:
+                raise
+            except CheckerUnavailable:
+                await asyncio.sleep(60)
+            except Exception:
+                log.exception("Автоматическое пополнение запаса: ошибка")
+                await asyncio.sleep(30)
+
     # ───────────────────────── запас в БД ─────────────────────────
 
     async def stock(self) -> dict[int, int]:
@@ -107,7 +202,7 @@ class FreeNamePool:
             rows = await s.execute(select(FreeName.length, func.count()).group_by(FreeName.length))
             return {length: count for length, count in rows.all()}
 
-    async def _store(self, names: list[str]) -> None:
+    async def _store(self, names: list[str], *, refill_length: int | None = None) -> None:
         async with self._store_lock:
             async with session_maker() as s:
                 unique = set(names)
@@ -116,9 +211,18 @@ class FreeNamePool:
                 existing = set(
                     (await s.scalars(select(FreeName.username).where(FreeName.username.in_(unique)))).all()
                 )
+                new_names = sorted(unique - existing)
+                if refill_length == 6:
+                    total, manual = (await s.execute(
+                        select(func.count(), func.max(FreeName.manual.cast(Integer)))
+                        .where(FreeName.length == 6)
+                    )).one()
+                    if manual:
+                        return
+                    new_names = new_names[:max(0, self.RESERVE - total)]
                 s.add_all(
-                    FreeName(username=name, length=len(name))
-                    for name in unique - existing
+                    FreeName(username=name, length=len(name), manual=False)
+                    for name in new_names
                 )
                 await s.commit()
 
@@ -141,6 +245,8 @@ class FreeNamePool:
         async with self._store_lock:
             async with session_maker() as s:
                 existing = set((await s.scalars(select(FreeName.username).where(FreeName.username.in_(clean)))).all())
+                if existing:
+                    await s.execute(update(FreeName).where(FreeName.username.in_(existing)).values(manual=True))
                 for name in sorted(clean - existing):
                     s.add(FreeName(username=name, length=len(name)))
                 await s.commit()
@@ -180,24 +286,26 @@ class FreeNamePool:
                     await s.scalars(
                         select(FreeName.username)
                         .where(FreeName.length == length)
-                        .order_by(FreeName.checked_at.desc())
+                        .order_by(FreeName.manual.desc(), FreeName.checked_at.desc(), FreeName.username)
                     )
                 ).all()
             )
         tries = 0
         for name in candidates:
-            if name in exclude or not await self._claim(name):
+            if name in exclude:
                 continue
             res = await self.checker.check(name, fresh=True)
             # Выдаём только после точного свежего подтверждения Telegram.
-            if res.is_free:
+            if res.is_free and res.source in ("mtproto", "bot"):
+                if not await self._claim(name):
+                    continue
                 await self._check_low_stock(length)
                 return res
-            if res.status in ("unknown", "likely"):
+            if res.status in ("free", "unknown", "likely"):
                 # Сервисы не ответили точно — ник не потерян, возвращаем в запас.
-                await self._store([name])
                 await self._check_low_stock(length)
                 return None
+            await self._claim(name)
             tries += 1
             if tries >= 3:
                 break

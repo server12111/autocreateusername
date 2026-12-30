@@ -63,10 +63,6 @@ async def apply_limits(pool: MTProtoPool, name_pool: FreeNamePool) -> None:
     async with session_maker() as session:
         pool.interval = max(1, await crud.get_setting_int(session, "acc_interval_sec"))
         pool.hour_limit = max(10, await crud.get_setting_int(session, "acc_hour_limit"))
-        name_pool.TARGET = {
-            5: max(0, await crud.get_setting_int(session, "pool_target_5")),
-            6: max(0, await crud.get_setting_int(session, "pool_target_6")),
-        }
 
 
 async def premium_expiry(bot: Bot) -> None:
@@ -254,6 +250,9 @@ async def main() -> None:
     await pool.keepalive()
     scheduler.add_job(apply_limits, "interval", seconds=60, args=[pool, name_pool])
     scheduler.add_job(pool.keepalive, "interval", hours=24, max_instances=1, coalesce=True)
+    scheduler.add_job(
+        name_pool.weekly_recheck, "cron", day_of_week="sun", hour=2, max_instances=1, coalesce=True,
+    )
     scheduler.add_job(premium_expiry, "interval", minutes=5, args=[bot])
     scheduler.add_job(
         inactive_reengagement, "interval", hours=1, args=[bot], max_instances=1, coalesce=True,

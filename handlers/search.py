@@ -306,11 +306,16 @@ async def _run_search(
         result = None
         forced = await crud.pop_forced_result(session, user)
         if forced:
-            result = CheckResult(forced, "free", True, True, source="admin")
+            if pool_length:
+                verified = await checker.check(forced, fresh=True)
+                if len(forced) == pool_length and verified.is_free and verified.source in ("bot", "mtproto"):
+                    result = verified
+            else:
+                result = CheckResult(forced, "free", True, True, source="admin")
         if not result and name_pool and pool_length:
             result = await name_pool.take(pool_length, exclude)
         if not result:
-            result, _ = await checker.find_free(generator, exclude=exclude)
+            result, _ = await checker.find_free(generator, exclude=exclude, exact=bool(pool_length))
     except CheckerUnavailable:
         await _refund(session, user, source)
         await _show_result(

@@ -193,6 +193,7 @@ class UsernameChecker:
         self.resolver = resolver
         self.bot: Bot | None = None
         self.sem = asyncio.Semaphore(concurrency)
+        self.background_sem = asyncio.Semaphore(max(1, concurrency * 7 // 10))
         self._cache: dict[str, tuple[CheckResult, float]] = {}  # ник -> (результат, годен до monotonic)
 
     def clear_cache(self) -> None:
@@ -238,7 +239,11 @@ class UsernameChecker:
         cached = self._cache.get(key)
         if not fresh and cached and cached[1] > time.monotonic():
             return cached[0]
-        res = await self._check(username, background)
+        if background:
+            async with self.background_sem:
+                res = await self._check(username, background)
+        else:
+            res = await self._check(username, background)
         # «Вероятно свободен» не запоминаем: как только аккаунты оживут, ник проверится точно
         if res.status not in ("unknown", "likely"):
             ttl = self.CACHE_FREE_TTL if res.is_free else self.CACHE_TAKEN_TTL
@@ -267,7 +272,7 @@ class UsernameChecker:
                 return CheckResult(username, status, False, False, frag["price"])
 
             # 3) Сначала проверяем через токены ботов. Они не расходуют пользовательские аккаунты.
-            resolved = await self.resolver.resolve(username) if self.resolver else "unavailable"
+            resolved = await self.resolver.resolve(username, background) if self.resolver else "unavailable"
             if resolved == "occupied":
                 return CheckResult(username, "taken", False, True, source="bot")
             if resolved == "reserved":
@@ -278,8 +283,8 @@ class UsernameChecker:
                 return CheckResult(username, "free", True, True, source="bot")
 
             # 4) Если токены ботов временно недоступны, используем аккаунты пула.
-            if self.pool.has_capacity(False):
-                mt = await self.pool.check_username(username, False)
+            if self.pool.has_capacity(background):
+                mt = await self.pool.check_username(username, background)
                 st = mt["status"]
                 if st == "free":
                     return CheckResult(username, "free", True, True)
@@ -311,6 +316,7 @@ class UsernameChecker:
         batch: int = 6,
         exclude: set[str] | None = None,
         max_seconds: float = 600,
+        exact: bool = False,
     ) -> tuple[CheckResult | None, int]:
         """Проверяет кандидатов пачками, пока не найдёт свободный.
 
@@ -332,16 +338,17 @@ class UsernameChecker:
                     names.append(n)
             if not names:
                 break
-            results = await asyncio.gather(*(self.check(n) for n in names))
+            results = await asyncio.gather(*(self.check(n, fresh=True) if exact else self.check(n) for n in names))
             checked += len(results)
             for r in results:
-                if r.is_free:
+                if r.is_free and (not exact or r.source in ("mtproto", "bot")):
                     return r, checked
-                unknown_streak = unknown_streak + 1 if r.status == "unknown" else 0
+                uncertain = r.status == "unknown" or (exact and (r.is_likely or r.is_free))
+                unknown_streak = unknown_streak + 1 if uncertain else 0
             # Точно свободного в пачке нет, но точная проверка недоступна — отдаём «вероятно свободный»,
             # а не ошибку «сервисы не отвечают»
             likely = next((r for r in results if r.is_likely), None)
-            if likely:
+            if likely and not exact:
                 return likely, checked
             if unknown_streak >= self.MAX_UNKNOWN_STREAK:
                 log.warning("Поиск остановлен: %d проверок подряд без ответа от сервисов", unknown_streak)

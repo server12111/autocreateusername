@@ -54,7 +54,7 @@ def test_pool_quota_and_reserved():
     assert w.hour_count == 1
     # Резервные аккаунты: каждый 5-й готовый (мин. 1 из >=2) — фон их не трогает
     reserved = pool._reserved()
-    assert len(reserved) == max(1, len(pool.workers) // pool.RESERVED_EVERY)
+    assert len(reserved) == 2
     # Исчерпаем фоновую долю у всех, кроме резервных
     for worker in pool.workers:
         if worker in reserved:

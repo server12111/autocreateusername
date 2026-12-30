@@ -185,11 +185,10 @@ def test_apply_limits_reads_settings():
         pool = FreeNamePool(checker)
         checker.pool.interval = 2
         checker.pool.hour_limit = 300
-        pool.TARGET = {5: 500, 6: 500}
         await bot_main.apply_limits(checker.pool, pool)
         assert checker.pool.interval == 3
         assert checker.pool.hour_limit == 150
-        assert pool.TARGET == {5: 42, 6: 24}
+        assert pool.RESERVE == 100
         # Границы: нули и мусор
         await crud.set_setting(s, "acc_interval_sec", "0")
         await crud.set_setting(s, "acc_hour_limit", "0")
@@ -270,5 +269,61 @@ def test_findings_pages_include_all_saved_nicknames(monkeypatch):
             assert first_names + second_names + last_names == [f"saved_{i:02}" for i in reversed(range(22))] + ["recent"]
             assert (await open_page("prof:finds:99"))[2] == last_names
             assert (await open_page("prof:finds:0"))[2] == first_names
+
+    run(flow())
+
+
+def test_weekly_recheck_removes_occupied_and_keeps_unknown():
+    from database.models import FreeName
+    from services.free_pool import FreeNamePool
+    from services.username_checker import CheckResult
+
+    async def flow():
+        async with session_maker() as session:
+            from sqlalchemy import delete
+            await session.execute(delete(FreeName))
+            session.add_all([
+                FreeName(username="free1", length=5),
+                FreeName(username="taken1", length=5),
+                FreeName(username="unknown1", length=5),
+            ])
+            await session.commit()
+
+        class Checker:
+            async def check(self, username, fresh=False, background=False):
+                assert fresh is True and background is True
+                status = {"free1": "free", "taken1": "taken", "unknown1": "unknown"}[username]
+                return CheckResult(username, status, status == "free", status == "free")
+
+        pool = FreeNamePool(Checker())
+        result = await pool.weekly_recheck()
+        assert result == {"checked": 3, "kept": 2, "removed": 1}
+        async with session_maker() as session:
+            names = set((await session.scalars(select(FreeName.username))).all())
+            assert names == {"free1", "unknown1"}
+
+    from sqlalchemy import select
+    run(flow())
+
+
+def test_manual_sixes_and_unlimited_fives():
+    from sqlalchemy import delete
+    from database.models import FreeName
+    from services.free_pool import FreeNamePool
+
+    async def flow():
+        pool = FreeNamePool(None)
+        async with session_maker() as session:
+            await session.execute(delete(FreeName))
+            await session.commit()
+        await pool._store([f"a{i:04d}" for i in range(105)])
+        assert await pool._refill_length() == 6
+        await pool.add_manual_names(["manual"])
+        assert await pool._refill_length() is None
+        await pool._remove(["manual"])
+        assert await pool._refill_length() == 6
+        await pool._store([f"a{i:05d}" for i in range(100)])
+        assert await pool._refill_length() is None
+        assert (await pool.stock())[5] == 105
 
     run(flow())
