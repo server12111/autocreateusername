@@ -102,14 +102,20 @@ def _accounts_screen(pool: MTProtoPool):
     return text, kb.as_markup()
 
 
-def _bot_tokens_screen(checker: UsernameChecker):
+def _bot_tokens_screen(checker: UsernameChecker, page: int = 1):
     resolver = checker.resolver
     text = "🤖 <b>ТОКЕНЫ БОТОВ ДЛЯ ПРОВЕРКИ</b>\n\n"
     kb = InlineKeyboardBuilder()
+    token_rows = resolver.token_info() if resolver else []
+    page_size = 8
+    page_count = max(1, (len(token_rows) + page_size - 1) // page_size)
+    page = max(1, min(page, page_count))
     if not resolver or not resolver.enabled:
         text += "Нет подключённых токенов. Проверьте API_ID/API_HASH и добавьте токен.\n"
     else:
-        for token, ready, flood_left in resolver.token_info():
+        if page_count > 1:
+            text += f"Страница <b>{page}</b> из <b>{page_count}</b>\n\n"
+        for token, ready, flood_left in token_rows[(page - 1) * page_size : page * page_size]:
             masked = token[:6] + "…" + token[-4:]
             status = "🟢 готов" if ready else f"⏳ FloodWait {flood_left} сек"
             primary = token == resolver.bot_token
@@ -118,6 +124,10 @@ def _bot_tokens_screen(checker: UsernameChecker):
             if not primary:
                 kb.button(text=f"🗑 {masked}", callback_data=f"adm:bot_token:del:{resolver.token_key(token)}")
     text += "\nТокены проверяются раньше аккаунтов пула. Можно отправить несколько токенов одним сообщением, по одному в строке."
+    if page > 1:
+        kb.button(text="⬅️ Предыдущая", callback_data=f"adm:bot_tokens:{page - 1}")
+    if page < page_count:
+        kb.button(text="Следующая ➡️", callback_data=f"adm:bot_tokens:{page + 1}")
     kb.button(text="➕ Добавить токены", callback_data="adm:bot_token:add")
     kb.button(text="🔙 К аккаунтам", callback_data="adm:acc")
     kb.adjust(1)
@@ -142,10 +152,12 @@ async def acc_menu(call: CallbackQuery, pool: MTProtoPool, state: FSMContext) ->
 
 
 @router.callback_query(F.data == "adm:bot_tokens")
+@router.callback_query(F.data.regexp(r"^adm:bot_tokens:[0-9]{1,19}$"))
 async def bot_tokens_menu(call: CallbackQuery, checker: UsernameChecker, state: FSMContext) -> None:
     await state.clear()
     await call.answer()
-    await safe_edit(call, *_bot_tokens_screen(checker))
+    page = 1 if call.data == "adm:bot_tokens" else int(call.data.rsplit(":", 1)[-1])
+    await safe_edit(call, *_bot_tokens_screen(checker, page))
 
 
 @router.callback_query(F.data == "adm:bot_token:add")
@@ -196,7 +208,7 @@ async def bot_token_delete(call: CallbackQuery, checker: UsernameChecker) -> Non
     else:
         checker.clear_cache()
         await call.answer("Токен удалён")
-    await safe_edit(call, *_bot_tokens_screen(checker))
+    await safe_edit(call, *_bot_tokens_screen(checker, 1))
 
 
 @router.callback_query(F.data == "adm:acc:cancel")
