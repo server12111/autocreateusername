@@ -188,7 +188,7 @@ def test_apply_limits_reads_settings():
         await bot_main.apply_limits(checker.pool, pool)
         assert checker.pool.interval == 3
         assert checker.pool.hour_limit == 150
-        assert pool.RESERVE == 100
+        assert pool.SIX_RESERVE == 100
         # Границы: нули и мусор
         await crud.set_setting(s, "acc_interval_sec", "0")
         await crud.set_setting(s, "acc_hour_limit", "0")
@@ -322,8 +322,16 @@ def test_manual_sixes_and_unlimited_fives():
         assert await pool._refill_length() == 5
         await pool._remove(["manual"])
         assert await pool._refill_length() == 6
-        await pool._store([f"a{i:05d}" for i in range(100)])
+        await pool._store([f"a{i:05d}" for i in range(99)])
         assert await pool._refill_length() == 5
-        assert (await pool.stock())[5] == 105
+        for start, end in ((105, 600), (600, 1100), (1100, 1485)):
+            await pool._store([f"a{i:04d}" for i in range(start, end)])
+        assert await pool._refill_length() == 6
+        await pool._store(["a00099"], refill_length=6)
+        await pool._store(["a00100"], refill_length=6)
+        assert (await pool.stock())[6] == 100
+        await pool._store([f"a{i:04d}" for i in range(1485, 1501)], refill_length=5)
+        assert await pool._refill_length() == 5
+        assert (await pool.stock())[5] == 1501
 
     run(flow())

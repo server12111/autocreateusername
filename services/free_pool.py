@@ -49,8 +49,9 @@ class FreeNamePool:
     QUIET_SEC = 15  # столько секунд без пользовательских поисков — бот «простаивает»
     BATCH = 6  # проверок за раз
     PAUSE = 1.0  # пауза между порциями, сек (бережём лимиты t.me и Fragment)
-    RESERVE = 100
-    LOW_STOCK_THRESHOLDS = {5: 100, 6: 100}
+    FIVE_RESERVE = 1500
+    SIX_RESERVE = 100
+    LOW_STOCK_THRESHOLDS = {5: FIVE_RESERVE, 6: SIX_RESERVE}
 
     def __init__(self, checker: UsernameChecker):
         self.checker = checker
@@ -92,11 +93,15 @@ class FreeNamePool:
         if length in self._low_stock_notified:
             return
         self._low_stock_notified.add(length)
+        next_step = (
+            "Бот пополняет запас автоматически." if length == 5
+            else "Загрузите новый .txt через админку."
+        )
         try:
             await self._low_stock_notifier(
                 f"⚠️ Запас ников почти закончился\n\n"
                 f"Для ников длиной <b>{length}</b> осталось: <b>{count}</b>\n"
-                f"Порог уведомления: <b>{threshold}</b>. Загрузите новый .txt через админку."
+                f"Порог уведомления: <b>{threshold}</b>. {next_step}"
             )
         except Exception:
             log.exception("Не удалось отправить уведомление о маленьком запасе ников")
@@ -145,7 +150,8 @@ class FreeNamePool:
 
     async def _refill_length(self) -> int:
         stock = await self.stock()
-        if stock.get(6, 0) < self.RESERVE and stock.get(6, 0) <= stock.get(5, 0):
+        five, six = stock.get(5, 0), stock.get(6, 0)
+        if six < self.SIX_RESERVE and six * self.FIVE_RESERVE <= five * self.SIX_RESERVE:
             async with session_maker() as session:
                 manual = await session.scalar(select(FreeName.username).where(
                     FreeName.length == 6, FreeName.manual.is_(True),
@@ -214,7 +220,7 @@ class FreeNamePool:
                     )).one()
                     if manual:
                         return
-                    new_names = new_names[:max(0, self.RESERVE - total)]
+                    new_names = new_names[:max(0, self.SIX_RESERVE - total)]
                 s.add_all(
                     FreeName(username=name, length=len(name), manual=False)
                     for name in new_names
