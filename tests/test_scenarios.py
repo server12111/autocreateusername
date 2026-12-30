@@ -319,11 +319,11 @@ def test_manual_sixes_and_unlimited_fives():
         await pool._store([f"a{i:04d}" for i in range(105)])
         assert await pool._refill_length() == 6
         await pool.add_manual_names(["manual"])
-        assert await pool._refill_length() is None
+        assert await pool._refill_length() == 5
         await pool._remove(["manual"])
         assert await pool._refill_length() == 6
         await pool._store([f"a{i:05d}" for i in range(100)])
-        assert await pool._refill_length() is None
+        assert await pool._refill_length() == 5
         assert (await pool.stock())[5] == 105
 
     run(flow())

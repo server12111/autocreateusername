@@ -143,10 +143,8 @@ class FreeNamePool:
         log.info("Недельная перепроверка запаса: проверено %d, оставлено %d, удалено %d", checked, kept, removed)
         return {"checked": checked, "kept": kept, "removed": removed}
 
-    async def _refill_length(self) -> int | None:
+    async def _refill_length(self) -> int:
         stock = await self.stock()
-        if stock.get(5, 0) < self.RESERVE:
-            return 5
         if stock.get(6, 0) < self.RESERVE and stock.get(6, 0) <= stock.get(5, 0):
             async with session_maker() as session:
                 manual = await session.scalar(select(FreeName.username).where(
@@ -154,7 +152,7 @@ class FreeNamePool:
                 ).limit(1))
             if manual is None:
                 return 6
-        return None
+        return 5
 
     async def _run(self) -> None:
         await asyncio.sleep(5)
@@ -166,9 +164,6 @@ class FreeNamePool:
                     await asyncio.sleep(30)
                     continue
                 length = await self._refill_length()
-                if length is None:
-                    await asyncio.sleep(30)
-                    continue
                 names = set()
                 for _ in range(self.BATCH * 50):
                     if len(names) >= self.BATCH:
