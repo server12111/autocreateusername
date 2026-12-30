@@ -332,6 +332,6 @@ def test_manual_sixes_and_unlimited_fives():
         assert (await pool.stock())[6] == 100
         await pool._store([f"a{i:04d}" for i in range(1485, 1501)], refill_length=5)
         assert await pool._refill_length() == 5
-        assert (await pool.stock())[5] == 1501
+        assert (await pool.stock())[5] == 1500
 
     run(flow())

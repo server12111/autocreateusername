@@ -213,14 +213,16 @@ class FreeNamePool:
                     (await s.scalars(select(FreeName.username).where(FreeName.username.in_(unique)))).all()
                 )
                 new_names = sorted(unique - existing)
-                if refill_length == 6:
+                if refill_length in (5, 6):
+                    reserve = self.FIVE_RESERVE if refill_length == 5 else self.SIX_RESERVE
                     total, manual = (await s.execute(
                         select(func.count(), func.max(FreeName.manual.cast(Integer)))
-                        .where(FreeName.length == 6)
+                        .where(FreeName.length == refill_length)
                     )).one()
-                    if manual:
+                    if refill_length == 6 and manual:
                         return
-                    new_names = new_names[:max(0, self.SIX_RESERVE - total)]
+                    new_names = [name for name in new_names if len(name) == refill_length]
+                    new_names = new_names[:max(0, reserve - total)]
                 s.add_all(
                     FreeName(username=name, length=len(name), manual=False)
                     for name in new_names
@@ -248,8 +250,12 @@ class FreeNamePool:
                 existing = set((await s.scalars(select(FreeName.username).where(FreeName.username.in_(clean)))).all())
                 if existing:
                     await s.execute(update(FreeName).where(FreeName.username.in_(existing)).values(manual=True))
-                for name in sorted(clean - existing):
-                    s.add(FreeName(username=name, length=len(name)))
+                candidates = sorted(clean - existing)
+                for length, reserve in ((5, self.FIVE_RESERVE), (6, self.SIX_RESERVE)):
+                    current = await s.scalar(select(func.count()).select_from(FreeName).where(FreeName.length == length)) or 0
+                    candidates_for_length = [name for name in candidates if len(name) == length]
+                    for name in candidates_for_length[:max(0, reserve - current)]:
+                        s.add(FreeName(username=name, length=length, manual=True))
                 await s.commit()
         added = len(clean - existing)
         for length in (5, 6):
